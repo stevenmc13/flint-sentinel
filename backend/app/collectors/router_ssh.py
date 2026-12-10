@@ -455,6 +455,128 @@ class RouterSSHClient:
         except Exception as exc:
             return f"# Unable to read router policy chains: {exc}"
 
+    @staticmethod
+    def parse_nft_ruleset_tables(raw: str) -> list[dict[str, Any]]:
+        """Split `nft list ruleset` output into per-table blocks with summary counts."""
+        table_re = re.compile(r"^table\s+(\S+)\s+(\S+)\s*\{")
+        chain_re = re.compile(r"^\s+chain\s+(\S+)\s*\{")
+        set_re = re.compile(r"^\s+(?:set|map|flowtable)\s+(\S+)\s*\{")
+        quoted_re = re.compile(r'"(?:\\.|[^"\\])*"')
+
+        tables: list[dict[str, Any]] = []
+        current: dict[str, Any] | None = None
+        depth = 0
+        in_chain = False
+
+        for line in raw.splitlines():
+            stripped_quotes = quoted_re.sub("", line)
+            opens = stripped_quotes.count("{")
+            closes = stripped_quotes.count("}")
+
+            if current is None:
+                m = table_re.match(line)
+                if m:
+                    family, name = m.group(1), m.group(2)
+                    current = {
+                        "id": f"{family} {name}",
+                        "family": family,
+                        "name": name,
+                        "chains": 0,
+                        "sets": 0,
+                        "rules": 0,
+                        "lines": [line],
+                    }
+                    depth = opens - closes
+                    in_chain = False
+                    if depth <= 0:
+                        text = "\n".join(current.pop("lines"))
+                        current["line_count"] = len(text.splitlines())
+                        current["text"] = text
+                        tables.append(current)
+                        current = None
+                        depth = 0
+                continue
+
+            current["lines"].append(line)
+            if depth == 1 and chain_re.match(line):
+                current["chains"] += 1
+                in_chain = True
+            elif depth == 1 and set_re.match(line):
+                current["sets"] += 1
+                in_chain = False
+            elif in_chain and depth == 2:
+                s = line.strip()
+                if s and not s.startswith(("type ", "}", "#")):
+                    current["rules"] += 1
+
+            depth += opens - closes
+            if depth <= 1:
+                in_chain = False
+            if depth <= 0:
+                text = "\n".join(current.pop("lines"))
+                current["line_count"] = len(text.splitlines())
+                current["text"] = text
+                tables.append(current)
+                current = None
+                depth = 0
+
+        if current is not None:
+            text = "\n".join(current.pop("lines"))
+            current["line_count"] = len(text.splitlines())
+            current["text"] = text
+            tables.append(current)
+
+        return tables
+
+    async def get_full_firewall_ruleset(self, *, source: str = "nft_compact") -> dict[str, Any]:
+        """Fetch the full live nftables ruleset or persistent OpenWrt UCI firewall config."""
+        max_chars = 600_000
+        if source == "nft_full":
+            cmd = "nft list ruleset 2>/dev/null || true"
+            cmd_label = "nft list ruleset"
+        elif source == "uci":
+            cmd = "cat /etc/config/firewall 2>/dev/null || uci show firewall 2>/dev/null || true"
+            cmd_label = "/etc/config/firewall"
+        else:
+            source = "nft_compact"
+            cmd = "nft -t list ruleset 2>/dev/null || nft list ruleset 2>/dev/null || true"
+            cmd_label = "nft -t list ruleset"
+
+        try:
+            raw = await self.run(cmd, timeout=20)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "source": source,
+                "command": cmd_label,
+                "error": str(exc),
+                "raw": "",
+                "truncated": False,
+                "total_chars": 0,
+                "line_count": 0,
+                "tables": [],
+            }
+
+        total_chars = len(raw)
+        truncated = total_chars > max_chars
+        display_raw = raw[:max_chars] if truncated else raw
+        if truncated:
+            last_nl = display_raw.rfind("\n")
+            if last_nl > 0:
+                display_raw = display_raw[:last_nl]
+
+        tables = self.parse_nft_ruleset_tables(display_raw) if source in ("nft_compact", "nft_full") else []
+        return {
+            "ok": True,
+            "source": source,
+            "command": cmd_label,
+            "raw": display_raw,
+            "truncated": truncated,
+            "total_chars": total_chars,
+            "line_count": len(display_raw.splitlines()) if display_raw else 0,
+            "tables": tables,
+        }
+
     # ===== FRIENDLY FIREWALL RULES MANAGER (OPENWRT FW4 UCI) =====
 
     @staticmethod

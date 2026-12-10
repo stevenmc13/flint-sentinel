@@ -30,6 +30,7 @@ function esc(str) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
 }
+window.esc = esc;
 
 function fmtTime(iso) {
   if (!iso) return "—";
@@ -301,6 +302,193 @@ async function loadVpnPolicies() {
 }
 
 let cachedFwRulesData = null;
+let cachedRulesetData = null;
+let rulesetLoadedOnce = false;
+let currentDisplayedRuleset = "";
+
+function filterRulesetText(rawText, query, isUci) {
+  const lines = rawText ? rawText.split("\n") : [];
+  const q = (query || "").trim().toLowerCase();
+  if (!q) {
+    return { text: rawText, matchCount: null, totalLines: lines.length };
+  }
+
+  const out = [];
+  let matchCount = 0;
+
+  if (isUci) {
+    let curSection = null;
+    let sectionEmitted = false;
+    for (const line of lines) {
+      if (/^config\s+/.test(line)) {
+        curSection = line;
+        sectionEmitted = false;
+      }
+      if (line.toLowerCase().includes(q)) {
+        matchCount++;
+        if (curSection && !sectionEmitted && line !== curSection) {
+          if (out.length) out.push("");
+          out.push(curSection);
+          sectionEmitted = true;
+        } else if (line === curSection) {
+          if (out.length) out.push("");
+          sectionEmitted = true;
+        }
+        out.push(line);
+      }
+    }
+    return { text: out.join("\n"), matchCount, totalLines: lines.length };
+  }
+
+  let curTable = null;
+  let tableEmitted = false;
+  let curBlock = null;
+  let blockEmitted = false;
+
+  for (const line of lines) {
+    if (/^table\s+\S+\s+\S+\s*\{/.test(line)) {
+      curTable = line;
+      tableEmitted = false;
+      curBlock = null;
+      blockEmitted = false;
+    } else if (/^\s+(?:chain|set|map|flowtable)\s+\S+\s*\{/.test(line)) {
+      curBlock = line;
+      blockEmitted = false;
+    } else if (line === "}") {
+      curTable = null;
+      curBlock = null;
+    } else if (/^\t\}$/.test(line) || /^    \}$/.test(line)) {
+      curBlock = null;
+    }
+
+    if (line.toLowerCase().includes(q)) {
+      matchCount++;
+      if (curTable && !tableEmitted && line !== curTable) {
+        if (out.length) out.push("");
+        out.push(curTable);
+        tableEmitted = true;
+      } else if (line === curTable) {
+        if (out.length) out.push("");
+        tableEmitted = true;
+      }
+      if (curBlock && !blockEmitted && line !== curBlock) {
+        out.push(curBlock);
+        blockEmitted = true;
+      } else if (line === curBlock) {
+        blockEmitted = true;
+      }
+      out.push(line);
+    }
+  }
+  return { text: out.join("\n"), matchCount, totalLines: lines.length };
+}
+
+window.selectRulesetTable = (tableId) => {
+  const sel = document.getElementById("fwr-ruleset-table");
+  if (!sel) return;
+  sel.value = tableId;
+  renderFirewallRuleset();
+};
+
+function renderFirewallRuleset() {
+  const pre = document.getElementById("fwr-ruleset-pre");
+  const meta = document.getElementById("fwr-ruleset-meta");
+  const tableSel = document.getElementById("fwr-ruleset-table");
+  const searchEl = document.getElementById("fwr-ruleset-search");
+  if (!pre || !meta || !tableSel) return;
+
+  if (!cachedRulesetData) {
+    meta.innerHTML = "";
+    pre.textContent = "Loading full ruleset from Flint 3...";
+    currentDisplayedRuleset = "";
+    return;
+  }
+
+  if (!cachedRulesetData.ok) {
+    tableSel.classList.add("hidden");
+    meta.innerHTML = `<span class="pill warn">Router SSH Error</span> <span>${esc(cachedRulesetData.error || "Unable to read ruleset")}</span>`;
+    pre.textContent = `# Unable to load full firewall ruleset: ${cachedRulesetData.error || "Router SSH offline"}`;
+    currentDisplayedRuleset = "";
+    return;
+  }
+
+  const tables = cachedRulesetData.tables || [];
+  const isUci = cachedRulesetData.source === "uci";
+
+  if (!isUci && tables.length) {
+    const prevTable = tableSel.value;
+    tableSel.classList.remove("hidden");
+    tableSel.innerHTML =
+      `<option value="">All tables (${tables.length})</option>` +
+      tables.map(t => `<option value="${esc(t.id)}">${esc(t.id)} (${t.chains} chains, ${t.rules} rules)</option>`).join("");
+    tableSel.value = tables.some(t => t.id === prevTable) ? prevTable : "";
+  } else {
+    tableSel.classList.add("hidden");
+    tableSel.value = "";
+  }
+
+  const selectedTableId = tableSel.value;
+  let baseText = cachedRulesetData.raw || "";
+  if (selectedTableId && tables.length) {
+    const found = tables.find(t => t.id === selectedTableId);
+    if (found) baseText = found.text || "";
+  }
+
+  const query = searchEl ? searchEl.value.trim() : "";
+  const { text, matchCount, totalLines } = filterRulesetText(baseText, query, isUci);
+  currentDisplayedRuleset = text;
+
+  const metaParts = [];
+  if (!isUci && tables.length) {
+    metaParts.push(
+      `<button type="button" class="ruleset-table-pill ${!selectedTableId ? "active" : ""}" onclick="selectRulesetTable('')">All (${tables.length})</button>`
+    );
+    for (const t of tables) {
+      metaParts.push(
+        `<button type="button" class="ruleset-table-pill ${selectedTableId === t.id ? "active" : ""}" onclick="selectRulesetTable('${esc(t.id)}')">${esc(t.id)} · ${t.rules} rules</button>`
+      );
+    }
+  }
+  metaParts.push(`<span class="pill muted">${esc(cachedRulesetData.command || cachedRulesetData.source)}</span>`);
+  if (matchCount !== null) {
+    metaParts.push(`<span>Showing <strong>${matchCount.toLocaleString()}</strong> matching lines of ${totalLines.toLocaleString()}</span>`);
+  } else {
+    metaParts.push(`<span>${totalLines.toLocaleString()} lines</span>`);
+  }
+  if (cachedRulesetData.truncated) {
+    metaParts.push(`<span class="pill warn">Truncated at 600 KB (switch to Compact Sets to omit large IP sets)</span>`);
+  }
+  if (cachedRulesetData.fetched_at) {
+    metaParts.push(`<span>Updated ${esc(fmtTime(cachedRulesetData.fetched_at))}</span>`);
+  }
+  meta.innerHTML = metaParts.join("");
+
+  if (!baseText.trim()) {
+    pre.textContent = "# Empty ruleset returned by router.";
+  } else if (query && matchCount === 0) {
+    pre.textContent = `# No ruleset lines match "${query}".`;
+  } else {
+    pre.textContent = text;
+  }
+}
+
+async function loadFirewallRuleset(force = false) {
+  if (!force && rulesetLoadedOnce) return;
+  const sourceSel = document.getElementById("fwr-ruleset-source");
+  const source = sourceSel ? sourceSel.value : "nft_compact";
+  const pre = document.getElementById("fwr-ruleset-pre");
+  if (pre && !cachedRulesetData) {
+    pre.textContent = "Loading full ruleset from Flint 3...";
+  }
+  try {
+    cachedRulesetData = await api(`/api/firewall/ruleset?source=${encodeURIComponent(source)}`);
+    rulesetLoadedOnce = true;
+    renderFirewallRuleset();
+  } catch (err) {
+    cachedRulesetData = { ok: false, source, error: err.message };
+    renderFirewallRuleset();
+  }
+}
 
 function renderFirewallAdminTable() {
   if (!cachedFwRulesData) return;
@@ -404,6 +592,9 @@ function renderFirewallRulesPage(data) {
 async function loadFirewallRulesPage() {
   const data = await api("/api/firewall/rules");
   renderFirewallRulesPage(data);
+  if (!rulesetLoadedOnce) {
+    loadFirewallRuleset(false);
+  }
 }
 
 window.applyFwTemplate = (tplId) => {
@@ -428,6 +619,7 @@ window.toggleCustomFwRule = async (sectionId, enable) => {
       body: JSON.stringify({ enabled: enable }),
     });
     renderFirewallRulesPage({ ...cachedFwRulesData, ...res });
+    loadFirewallRuleset(true);
     showToast(enable ? "Firewall rule enabled" : "Firewall rule paused");
   } catch (err) {
     showToast(`Error: ${err.message}`);
@@ -439,6 +631,7 @@ window.deleteCustomFwRule = async (sectionId, name) => {
   try {
     const res = await api(`/api/firewall/rules/${encodeURIComponent(sectionId)}`, { method: "DELETE" });
     renderFirewallRulesPage({ ...cachedFwRulesData, ...res });
+    loadFirewallRuleset(true);
     showToast("Firewall rule deleted from Flint 3");
   } catch (err) {
     showToast(`Error: ${err.message}`);
@@ -492,13 +685,153 @@ window.toggleDeviceAdminBlock = async (mac, name, enable, checkboxEl) => {
       method: "PUT",
       body: JSON.stringify({ block_router_admin: enable, sync_vpn_domains: false }),
     });
-    if (currentTab === "firewall") await loadFirewallRulesPage();
+    if (currentTab === "firewall") {
+      await loadFirewallRulesPage();
+      loadFirewallRuleset(true);
+    }
     showToast(enable ? `Blocked router admin access for ${name}` : `Restored router admin access for ${name}`);
   } catch (err) {
     checkboxEl.checked = !enable;
     showToast(`Error: ${err.message}`);
   }
 };
+
+let attackMapRenderer = null;
+let worldGeoRequested = false;
+let lastAttackMapFetchMs = 0;
+let attackMapInFlight = false;
+let cachedAttackMapData = null;
+
+function ensureAttackMapRenderer() {
+  if (attackMapRenderer) return attackMapRenderer;
+  const canvas = document.getElementById("ti-attack-map-canvas");
+  const tooltip = document.getElementById("ti-attack-map-tooltip");
+  if (!canvas || typeof window.AttackMapRenderer !== "function") return null;
+  attackMapRenderer = new window.AttackMapRenderer(canvas, tooltip);
+  if (!worldGeoRequested) {
+    worldGeoRequested = true;
+    api("/api/threat-intel/attack-map/world-geo")
+      .then(res => {
+        if (res && res.ok && res.topology && attackMapRenderer) {
+          attackMapRenderer.setWorldTopoJson(res.topology);
+        }
+      })
+      .catch(() => {});
+  }
+  return attackMapRenderer;
+}
+
+function renderAttackMapBreakdown(data) {
+  const meta = document.getElementById("ti-map-meta");
+  const countriesBox = document.getElementById("ti-map-countries");
+  const tbody = document.getElementById("ti-map-attacks-tbody");
+  if (!meta || !countriesBox || !tbody) return;
+
+  const s = data.summary || {};
+  const home = data.home || {};
+  const attacks = data.attacks || [];
+  const countries = data.top_countries || [];
+
+  const homePill = home.detected
+    ? `<span class="pill ok">Home: ${esc(home.label || "Detected")}${home.ip ? ` (${esc(home.ip)})` : ""}</span>`
+    : `<span class="pill warn">Home location not detected — click "My Location"</span>`;
+
+  const metaParts = [
+    homePill,
+    `<span class="pill danger">${(s.total_hits || 0).toLocaleString()} blocked hits</span>`,
+    `<span class="pill iot">${(s.mapped_ips || 0).toLocaleString()} mapped origins (${(s.countries_count || 0)} countries)</span>`,
+  ];
+  if (s.outbound_hits) {
+    metaParts.push(`<span class="pill watchlist">${s.outbound_hits.toLocaleString()} outbound threat blocks</span>`);
+  }
+  if (data.ungeolocated_count) {
+    metaParts.push(`<span class="muted-text small">${data.ungeolocated_count} pending GeoIP</span>`);
+  }
+  if (data.fetched_at) {
+    metaParts.push(`<span>Updated ${esc(fmtTime(data.fetched_at))}</span>`);
+  }
+  meta.innerHTML = metaParts.join("");
+
+  if (!countries.length) {
+    countriesBox.innerHTML = `<p class="muted-text small">No geolocated blocked attacks in this time window yet.</p>`;
+  } else {
+    const maxHits = Math.max(1, countries[0].hits || 1);
+    countriesBox.innerHTML = countries.slice(0, 8).map(c => {
+      const pct = Math.max(6, Math.round((c.hits / maxHits) * 100));
+      return `
+        <div class="country-bar-item">
+          <div class="country-bar-top">
+            <span><strong>${esc(c.country || c.country_code)}</strong> <span class="muted-text small">(${c.unique_ips} IP${c.unique_ips === 1 ? "" : "s"})</span></span>
+            <span class="pill danger">${(c.hits || 0).toLocaleString()}</span>
+          </div>
+          <div class="country-bar-track"><div class="country-bar-fill" style="width:${pct}%;"></div></div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  if (!attacks.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="muted-text">No blocked attacks logged in this time window. Try switching to "All Blocked WAN Drops" or a wider window.</td></tr>`;
+  } else {
+    tbody.innerHTML = attacks.slice(0, 35).map(a => {
+      const loc = [a.city, a.country_code || a.country].filter(Boolean).join(", ") || "Unknown";
+      const sub = a.isp ? `<span class="sub-host">${esc(a.isp)}</span>` : "";
+      const ports = (a.ports || []).length ? a.ports.slice(0, 4).join(", ") : "—";
+      const kindMeta =
+        a.kind === "threat_out" || a.kind === "ip_block_out"
+          ? { cls: "danger", label: "Outbound IPS" }
+          : a.kind === "wan_drop"
+            ? { cls: "watchlist", label: "WAN Probe" }
+            : { cls: "danger", label: "Inbound IPS" };
+      return `
+        <tr class="map-attack-row"
+            onmouseenter="highlightAttackOnMap('${esc(a.ip)}')"
+            onmouseleave="highlightAttackOnMap(null)">
+          <td><code>${esc(a.ip)}</code></td>
+          <td><strong>${esc(loc)}</strong>${sub}</td>
+          <td><span class="pill ${kindMeta.cls}">${kindMeta.label}</span></td>
+          <td><code>${esc(ports)}</code></td>
+          <td><strong>${(a.hits || 0).toLocaleString()}</strong></td>
+          <td>${fmtTime(a.last_ts)}</td>
+        </tr>
+      `;
+    }).join("");
+  }
+}
+
+window.highlightAttackOnMap = (ip) => {
+  if (attackMapRenderer) attackMapRenderer.setHighlightIp(ip);
+};
+
+async function loadAttackMap(force = false) {
+  const renderer = ensureAttackMapRenderer();
+  if (renderer) {
+    renderer._resize();
+    renderer.start();
+  }
+  const now = Date.now();
+  if (!force && lastAttackMapFetchMs && now - lastAttackMapFetchMs < 30000) return;
+  if (attackMapInFlight) return;
+  attackMapInFlight = true;
+
+  const scope = (document.getElementById("ti-map-scope") || {}).value || "ips";
+  const win = (document.getElementById("ti-map-window") || {}).value || "24h";
+  try {
+    const data = await api(`/api/threat-intel/attack-map?scope=${encodeURIComponent(scope)}&window=${encodeURIComponent(win)}&limit=100`);
+    cachedAttackMapData = data;
+    lastAttackMapFetchMs = Date.now();
+    if (renderer) {
+      renderer.setData(data.home, data.attacks || []);
+      renderer.start();
+    }
+    renderAttackMapBreakdown(data);
+  } catch (err) {
+    const meta = document.getElementById("ti-map-meta");
+    if (meta) meta.innerHTML = `<span class="pill warn">Map error</span> <span>${esc(err.message)}</span>`;
+  } finally {
+    attackMapInFlight = false;
+  }
+}
 
 async function loadThreatIntel() {
   const data = await api("/api/threat-intel");
@@ -531,6 +864,8 @@ async function loadThreatIntel() {
       </tr>
     `;
   }).join("");
+
+  loadAttackMap(false);
 }
 
 window.toggleThreatFeed = async (feedId, patch) => {
@@ -904,7 +1239,10 @@ async function refreshActiveTab() {
     await loadOverview();
     if (currentTab === "devices") await loadDevices();
     if (currentTab === "vpn") await loadVpnPolicies();
-    if (currentTab === "firewall") await loadFirewallRulesPage();
+    if (currentTab === "firewall") {
+      await loadFirewallRulesPage();
+      loadFirewallRuleset(true);
+    }
     if (currentTab === "dns") await loadDns();
     if (currentTab === "threatintel") await loadThreatIntel();
     if (currentTab === "connections") await loadConnections();
@@ -1019,6 +1357,9 @@ document.querySelectorAll(".nav-btn").forEach(btn => {
     const [title, sub] = TAB_TITLES[currentTab];
     document.getElementById("page-title").textContent = title;
     document.getElementById("page-subtitle").textContent = sub;
+    if (currentTab !== "threatintel" && attackMapRenderer) {
+      attackMapRenderer.stop();
+    }
     refreshActiveTab();
   });
 });
@@ -1027,6 +1368,8 @@ document.getElementById("btn-refresh").addEventListener("click", async () => {
   showToast("Polling Flint 3 & AdGuard Home...");
   await api("/api/collect/now", { method: "POST" });
   await refreshActiveTab();
+  if (currentTab === "firewall") await loadFirewallRuleset(true);
+  if (currentTab === "threatintel") await loadAttackMap(true);
   if (activeDrawerMac) await loadDeviceDrawer(activeDrawerMac);
   showToast("Telemetry updated");
 });
@@ -1096,12 +1439,36 @@ document.getElementById("fwr-create-form").addEventListener("submit", async (e) 
       }),
     });
     renderFirewallRulesPage({ ...cachedFwRulesData, ...res });
+    loadFirewallRuleset(true);
     document.getElementById("fwr-name").value = "";
     document.getElementById("fwr-ports").value = "";
     document.getElementById("fwr-dest-ip").value = "";
     showToast("Firewall rule added & active on Flint 3");
   } catch (err) {
     showToast(`Error: ${err.message}`);
+  }
+});
+
+document.getElementById("fwr-ruleset-source").addEventListener("change", () => {
+  loadFirewallRuleset(true);
+});
+document.getElementById("fwr-ruleset-table").addEventListener("change", renderFirewallRuleset);
+document.getElementById("fwr-ruleset-search").addEventListener("input", renderFirewallRuleset);
+document.getElementById("fwr-ruleset-refresh-btn").addEventListener("click", async () => {
+  showToast("Refreshing full firewall ruleset from Flint 3...");
+  await loadFirewallRuleset(true);
+  showToast(cachedRulesetData && cachedRulesetData.ok ? "Firewall ruleset updated" : "Could not refresh ruleset");
+});
+document.getElementById("fwr-ruleset-copy-btn").addEventListener("click", async () => {
+  if (!currentDisplayedRuleset) {
+    showToast("Nothing to copy yet");
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(currentDisplayedRuleset);
+    showToast("Ruleset copied to clipboard");
+  } catch {
+    showToast("Clipboard copy failed — select text manually");
   }
 });
 document.getElementById("dns-filter-btn").addEventListener("click", loadDns);
@@ -1155,6 +1522,74 @@ document.getElementById("ti-lookup-form").addEventListener("submit", async (e) =
     }
   } catch (err) {
     out.textContent = `Error: ${err.message}`;
+  }
+});
+
+document.getElementById("ti-map-scope").addEventListener("change", () => loadAttackMap(true));
+document.getElementById("ti-map-window").addEventListener("change", () => loadAttackMap(true));
+document.getElementById("ti-map-refresh-btn").addEventListener("click", async () => {
+  showToast("Refreshing geolocated attack map...");
+  await loadAttackMap(true);
+  showToast("Attack map updated");
+});
+document.getElementById("ti-map-pause-btn").addEventListener("click", (e) => {
+  const r = ensureAttackMapRenderer();
+  if (!r) return;
+  const nextPaused = !r.paused;
+  r.setPaused(nextPaused);
+  e.target.textContent = nextPaused ? "Resume" : "Pause";
+});
+document.getElementById("ti-map-home-btn").addEventListener("click", () => {
+  const form = document.getElementById("ti-map-home-form");
+  form.classList.toggle("hidden");
+  if (!form.classList.contains("hidden") && cachedAttackMapData && cachedAttackMapData.home) {
+    const h = cachedAttackMapData.home;
+    document.getElementById("ti-home-label").value = h.label || "";
+    document.getElementById("ti-home-lat").value = h.lat ?? "";
+    document.getElementById("ti-home-lon").value = h.lon ?? "";
+  }
+});
+document.getElementById("ti-home-cancel-btn").addEventListener("click", () => {
+  document.getElementById("ti-map-home-form").classList.add("hidden");
+});
+document.getElementById("ti-home-autodetect-btn").addEventListener("click", async () => {
+  showToast("Auto-detecting your WAN location...");
+  try {
+    await api("/api/threat-intel/attack-map/home", {
+      method: "POST",
+      body: JSON.stringify({ auto_detect: true }),
+    });
+    document.getElementById("ti-map-home-form").classList.add("hidden");
+    await loadAttackMap(true);
+    showToast("Home location updated");
+  } catch (err) {
+    showToast(`Error: ${err.message}`);
+  }
+});
+document.getElementById("ti-map-home-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const lat = parseFloat(document.getElementById("ti-home-lat").value.trim());
+  const lon = parseFloat(document.getElementById("ti-home-lon").value.trim());
+  const label = document.getElementById("ti-home-label").value.trim();
+  if (Number.isNaN(lat) || Number.isNaN(lon)) {
+    showToast("Please enter valid numeric Latitude and Longitude");
+    return;
+  }
+  try {
+    await api("/api/threat-intel/attack-map/home", {
+      method: "POST",
+      body: JSON.stringify({ auto_detect: false, lat, lon, label }),
+    });
+    document.getElementById("ti-map-home-form").classList.add("hidden");
+    await loadAttackMap(true);
+    showToast("Saved custom home location");
+  } catch (err) {
+    showToast(`Error: ${err.message}`);
+  }
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && currentTab === "threatintel" && attackMapRenderer && !attackMapRenderer.paused) {
+    attackMapRenderer.start();
   }
 });
 

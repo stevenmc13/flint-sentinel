@@ -342,7 +342,7 @@
           </div>
         </div>
 
-        <div class="card">
+        <div class="card" style="margin-bottom: 1rem;">
           <details>
             <summary style="cursor:pointer; font-weight:600; color:var(--muted);">View Stock / System Flint 3 Firewall Rules (Read-Only)</summary>
             <div class="table-wrap" style="margin-top:0.75rem;">
@@ -360,6 +360,30 @@
               </table>
             </div>
           </details>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>Full Flint 3 Firewall Ruleset</h3>
+              <span class="muted-text small">Complete live kernel <code>nftables</code> ruleset (<code>inet fw4</code>, <code>inet flint_sentinel</code>, etc.) or persistent <code>/etc/config/firewall</code> configuration.</span>
+            </div>
+            <div class="filters">
+              <select id="fwr-ruleset-source" title="Choose ruleset source">
+                <option value="nft_compact">Live nftables (Compact Sets)</option>
+                <option value="nft_full">Live nftables (Full + Set Elements)</option>
+                <option value="uci">OpenWrt UCI (/etc/config/firewall)</option>
+              </select>
+              <select id="fwr-ruleset-table" title="Filter by nftables table">
+                <option value="">All tables</option>
+              </select>
+              <input id="fwr-ruleset-search" type="text" placeholder="Filter ruleset lines..." />
+              <button type="button" id="fwr-ruleset-copy-btn" class="btn-secondary">Copy</button>
+              <button type="button" id="fwr-ruleset-refresh-btn" class="btn-secondary">Refresh</button>
+            </div>
+          </div>
+          <div id="fwr-ruleset-meta" class="ruleset-meta"></div>
+          <pre id="fwr-ruleset-pre" class="code-preview ruleset-preview">Loading full ruleset from Flint 3...</pre>
         </div>
       </section>
 
@@ -492,6 +516,79 @@
               </thead>
               <tbody id="ti-feeds-tbody"></tbody>
             </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>Live Blocked Attacks Geolocation Map</h3>
+              <span class="muted-text small">Animated attack vectors between geolocated threat origins and your Flint 3 location. Hover any origin dot or row to inspect.</span>
+            </div>
+            <div class="filters">
+              <select id="ti-map-scope" title="Attack data source">
+                <option value="ips">IPS &amp; Threat Blocks</option>
+                <option value="all_wan">All Blocked WAN Drops</option>
+              </select>
+              <select id="ti-map-window" title="Time range">
+                <option value="1h">Last 1 Hour</option>
+                <option value="6h">Last 6 Hours</option>
+                <option value="24h" selected>Last 24 Hours</option>
+                <option value="7d">Last 7 Days</option>
+                <option value="all">All Time</option>
+              </select>
+              <button type="button" id="ti-map-pause-btn" class="btn-secondary">Pause</button>
+              <button type="button" id="ti-map-home-btn" class="btn-secondary">My Location</button>
+              <button type="button" id="ti-map-refresh-btn" class="btn-secondary">Refresh Map</button>
+            </div>
+          </div>
+
+          <form id="ti-map-home-form" class="map-home-editor hidden">
+            <span class="muted-text small">Set your router's map coordinates (or auto-detect from WAN IP):</span>
+            <input id="ti-home-label" type="text" placeholder="City / Label (e.g. London, UK)" />
+            <input id="ti-home-lat" type="text" placeholder="Lat (e.g. 51.51)" style="width:115px;" />
+            <input id="ti-home-lon" type="text" placeholder="Lon (e.g. -0.13)" style="width:115px;" />
+            <button type="submit" class="btn-ok">Save</button>
+            <button type="button" id="ti-home-autodetect-btn" class="btn-secondary">Auto-Detect</button>
+            <button type="button" id="ti-home-cancel-btn" class="btn-secondary">Close</button>
+          </form>
+
+          <div id="ti-map-meta" class="ruleset-meta" style="margin-bottom:0.65rem;"></div>
+
+          <div class="attack-map-stage">
+            <canvas id="ti-attack-map-canvas"></canvas>
+            <div id="ti-attack-map-tooltip" class="map-tooltip hidden"></div>
+            <div class="map-legend">
+              <span><i class="legend-dot home"></i> Your Location</span>
+              <span><i class="legend-dot inbound"></i> Inbound Threat IPS</span>
+              <span><i class="legend-dot outbound"></i> Outbound Threat Block</span>
+              <span><i class="legend-dot wan"></i> WAN Probe</span>
+            </div>
+          </div>
+
+          <div class="map-breakdown">
+            <div>
+              <h4 class="section-label">Top Attacking Countries</h4>
+              <div id="ti-map-countries" class="stack"></div>
+            </div>
+            <div>
+              <h4 class="section-label">Recent Geolocated Blocked Attacks</h4>
+              <div class="table-wrap" style="max-height:260px; overflow-y:auto;">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Origin IP</th>
+                      <th>Location / ISP</th>
+                      <th>Type</th>
+                      <th>Ports</th>
+                      <th>Hits</th>
+                      <th>Last Seen</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ti-map-attacks-tbody"></tbody>
+                </table>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -695,6 +792,7 @@
     </div>
   </aside>
 
+  <script src="/static/attack-map.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

@@ -25,6 +25,7 @@ from .detection.engine import (
     detect_vpn_domain_label,
 )
 from .threat_intel import ThreatIntelManager
+from .geoip import GeoIPService
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("flint-sentinel")
@@ -36,6 +37,7 @@ class AppState:
         self.ssh = RouterSSHClient()
         self.adguard = AdGuardClient()
         self.threat_intel = ThreatIntelManager(self.db)
+        self.geoip = GeoIPService(self.db)
         self.engine = DetectionEngine(self.db, threat_intel=self.threat_intel)
         self.syslog: SyslogServer | None = None
         self.bg_tasks: list[asyncio.Task] = []
@@ -222,6 +224,13 @@ class AntiBypassPayload(BaseModel):
 class ThreatFeedUpdatePayload(BaseModel):
     enabled: bool | None = None
     enforce_ips: bool | None = None
+
+
+class HomeLocationPayload(BaseModel):
+    auto_detect: bool = False
+    lat: float | None = None
+    lon: float | None = None
+    label: str = ""
 
 
 class GlobalFirewallModePayload(BaseModel):
@@ -569,6 +578,139 @@ async def threat_intel_lookup(q: str = Query(..., min_length=2)) -> dict[str, An
     }
 
 
+ATTACK_MAP_WINDOWS: dict[str, int | None] = {
+    "1h": 1,
+    "6h": 6,
+    "24h": 24,
+    "7d": 24 * 7,
+    "all": None,
+}
+
+
+@app.get("/api/threat-intel/attack-map")
+async def get_threat_attack_map(
+    scope: str = Query("ips"),
+    window: str = Query("24h"),
+    limit: int = Query(100, ge=10, le=200),
+) -> dict[str, Any]:
+    clean_scope = scope.strip().lower()
+    if clean_scope not in ("ips", "all_wan"):
+        raise HTTPException(status_code=400, detail="scope must be 'ips' or 'all_wan'")
+    clean_window = window.strip().lower()
+    if clean_window not in ATTACK_MAP_WINDOWS:
+        raise HTTPException(status_code=400, detail="window must be one of: 1h, 6h, 24h, 7d, all")
+
+    hours = ATTACK_MAP_WINDOWS[clean_window]
+    agg = await state.db.get_blocked_attack_origins(scope=clean_scope, hours=hours, limit=limit)
+    items = agg["items"]
+    home_task = state.geoip.get_home_location(fallback_wan_ip=agg.get("observed_wan_ip") or "")
+    geo_task = state.geoip.lookup_ips([it["ip"] for it in items], max_remote=100)
+    by_ip_task = state.db.get_device_maps()
+    home, geo_map, (by_ip, _) = await asyncio.gather(home_task, geo_task, by_ip_task)
+
+    attacks: list[dict[str, Any]] = []
+    country_stats: dict[str, dict[str, Any]] = {}
+    inbound_hits = 0
+    outbound_hits = 0
+    ungeolocated = 0
+
+    for it in items:
+        ip = it["ip"]
+        geo = geo_map.get(ip)
+        if it["direction"] == "outbound":
+            outbound_hits += it["hits"]
+        else:
+            inbound_hits += it["hits"]
+
+        if not geo:
+            ungeolocated += 1
+            continue
+
+        lan_devices = []
+        for lip in it.get("lan_ips") or []:
+            dev = by_ip.get(lip)
+            lan_devices.append(dev["display_name"] if dev else lip)
+
+        feeds = state.threat_intel.match_ip(ip)
+        attacks.append(
+            {
+                **it,
+                "lat": geo["lat"],
+                "lon": geo["lon"],
+                "country": geo.get("country") or "Unknown",
+                "country_code": geo.get("country_code") or "",
+                "city": geo.get("city") or "",
+                "isp": geo.get("isp") or "",
+                "asn": geo.get("asn") or "",
+                "feeds": feeds,
+                "lan_devices": lan_devices,
+            }
+        )
+
+        cc = geo.get("country_code") or "??"
+        cname = geo.get("country") or "Unknown"
+        cs = country_stats.get(cc)
+        if cs is None:
+            cs = {"country_code": cc, "country": cname, "hits": 0, "ips": set()}
+            country_stats[cc] = cs
+        cs["hits"] += it["hits"]
+        cs["ips"].add(ip)
+
+    top_countries = [
+        {
+            "country_code": c["country_code"],
+            "country": c["country"],
+            "hits": c["hits"],
+            "unique_ips": len(c["ips"]),
+        }
+        for c in sorted(country_stats.values(), key=lambda x: (x["hits"], len(x["ips"])), reverse=True)[:10]
+    ]
+
+    return {
+        "ok": True,
+        "scope": clean_scope,
+        "window": clean_window,
+        "home": home,
+        "attacks": attacks,
+        "ungeolocated_count": ungeolocated,
+        "top_countries": top_countries,
+        "summary": {
+            "total_hits": agg["total_hits"],
+            "total_unique_ips": agg["total_unique_ips"],
+            "mapped_ips": len(attacks),
+            "countries_count": len(country_stats),
+            "inbound_hits": inbound_hits,
+            "outbound_hits": outbound_hits,
+        },
+        "fetched_at": utc_now_iso(),
+    }
+
+
+@app.post("/api/threat-intel/attack-map/home")
+async def update_attack_map_home(body: HomeLocationPayload) -> dict[str, Any]:
+    if body.auto_detect:
+        agg = await state.db.get_blocked_attack_origins(scope="all_wan", hours=24, limit=5)
+        home = await state.geoip.get_home_location(
+            fallback_wan_ip=agg.get("observed_wan_ip") or "",
+            force_refresh=True,
+        )
+        return {"ok": True, "home": home}
+
+    if body.lat is None or body.lon is None:
+        raise HTTPException(status_code=400, detail="Provide both lat and lon, or set auto_detect=true")
+    try:
+        home = await state.geoip.set_home_location(lat=body.lat, lon=body.lon, label=body.label)
+        return {"ok": True, "home": home}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/threat-intel/attack-map/world-geo")
+async def get_attack_map_world_geo() -> dict[str, Any]:
+    topo = await state.geoip.get_world_topojson()
+    return {"ok": topo is not None, "topology": topo}
+
+
 @app.get("/api/firewall/policies")
 async def get_firewall_policies() -> dict[str, Any]:
     mode = (await state.db.get_meta("default_vpn_mode")) or "allow"
@@ -695,6 +837,16 @@ async def get_firewall_rules() -> dict[str, Any]:
         "templates": FIREWALL_RULE_TEMPLATES,
         "devices": devices,
     }
+
+
+@app.get("/api/firewall/ruleset")
+async def get_firewall_ruleset(source: str = Query("nft_compact")) -> dict[str, Any]:
+    clean_source = source.strip().lower()
+    if clean_source not in ("nft_compact", "nft_full", "uci"):
+        raise HTTPException(status_code=400, detail="source must be 'nft_compact', 'nft_full', or 'uci'")
+    res = await state.ssh.get_full_firewall_ruleset(source=clean_source)
+    res["fetched_at"] = utc_now_iso()
+    return res
 
 
 @app.post("/api/firewall/rules")

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import aiosqlite
-from datetime import datetime, timezone
+import ipaddress
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -93,6 +94,19 @@ CREATE TABLE IF NOT EXISTS threat_feeds (
     last_updated TEXT NOT NULL DEFAULT '',
     last_error TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS ip_geo_cache (
+    ip TEXT PRIMARY KEY,
+    lat REAL NOT NULL DEFAULT 0.0,
+    lon REAL NOT NULL DEFAULT 0.0,
+    country TEXT NOT NULL DEFAULT '',
+    country_code TEXT NOT NULL DEFAULT '',
+    city TEXT NOT NULL DEFAULT '',
+    isp TEXT NOT NULL DEFAULT '',
+    asn TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ok',
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -149,6 +163,7 @@ class Database:
             await self.conn.execute("ALTER TABLE devices ADD COLUMN block_router_admin INTEGER NOT NULL DEFAULT 0")
         await self.conn.execute("CREATE INDEX IF NOT EXISTS idx_dns_mac ON dns_events(client_mac)")
         await self.conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_mac ON alerts(device_mac)")
+        await self.conn.execute("CREATE INDEX IF NOT EXISTS idx_syslog_type_ts ON syslog_events(event_type, ts DESC)")
         # Backfill hardware vendor / Randomized MAC for existing devices missing vendor
         async with self.conn.execute("SELECT mac FROM devices WHERE vendor = ''") as cur:
             missing = [row["mac"] for row in await cur.fetchall()]
@@ -750,3 +765,240 @@ class Database:
             stats["top_dns_clients"] = [dict(r) for r in await cur.fetchall()]
 
         return stats
+
+    async def get_geo_cache_bulk(self, ips: list[str]) -> dict[str, dict[str, Any]]:
+        clean = sorted({ip.strip() for ip in ips if ip and ip.strip()})
+        if not clean:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        chunk_size = 400
+        for i in range(0, len(clean), chunk_size):
+            chunk = clean[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            async with self.conn.execute(
+                f"SELECT * FROM ip_geo_cache WHERE ip IN ({placeholders})",
+                chunk,
+            ) as cur:
+                for row in await cur.fetchall():
+                    out[row["ip"]] = dict(row)
+        return out
+
+    async def upsert_geo_cache_bulk(self, entries: list[dict[str, Any]]) -> None:
+        if not entries:
+            return
+        now = utc_now_iso()
+        rows = [
+            (
+                e["ip"],
+                float(e.get("lat") or 0.0),
+                float(e.get("lon") or 0.0),
+                e.get("country") or "",
+                e.get("country_code") or "",
+                e.get("city") or "",
+                e.get("isp") or "",
+                e.get("asn") or "",
+                e.get("status") or "ok",
+                now,
+            )
+            for e in entries
+            if e.get("ip")
+        ]
+        if not rows:
+            return
+        await self.conn.executemany(
+            """
+            INSERT INTO ip_geo_cache (ip, lat, lon, country, country_code, city, isp, asn, status, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(ip) DO UPDATE SET
+                lat=excluded.lat,
+                lon=excluded.lon,
+                country=excluded.country,
+                country_code=excluded.country_code,
+                city=excluded.city,
+                isp=excluded.isp,
+                asn=excluded.asn,
+                status=excluded.status,
+                updated_at=excluded.updated_at
+            """,
+            rows,
+        )
+        await self.conn.commit()
+
+    async def get_blocked_attack_origins(
+        self,
+        *,
+        scope: str = "ips",
+        hours: int | None = 24,
+        limit: int = 120,
+    ) -> dict[str, Any]:
+        """Aggregate blocked external attack origins from router firewall syslog events."""
+        since_iso = ""
+        if hours is not None and hours > 0:
+            since_iso = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+
+        clauses = ["event_type = 'firewall'"]
+        params: list[Any] = []
+        if since_iso:
+            clauses.append("ts >= ?")
+            params.append(since_iso)
+
+        if scope == "ips":
+            clauses.append(
+                "("
+                "message LIKE '%FLINT_SENTINEL_THREAT_IN%' OR "
+                "message LIKE '%FLINT_SENTINEL_THREAT_OUT%' OR "
+                "message LIKE '%FLINT_SENTINEL_IPBLOCK%'"
+                ")"
+            )
+        else:
+            clauses.append(
+                "("
+                "message LIKE '%FLINT_SENTINEL_THREAT_IN%' OR "
+                "message LIKE '%FLINT_SENTINEL_THREAT_OUT%' OR "
+                "message LIKE '%FLINT_SENTINEL_IPBLOCK%' OR "
+                "message LIKE '%drop wan in%'"
+                ")"
+            )
+
+        where = " AND ".join(clauses)
+        # Fetch aggregated groups by (src_ip, dst_ip, kind) in SQL so even 100k+ syslog rows stay fast
+        sql = f"""
+            SELECT
+                CASE
+                    WHEN message LIKE '%FLINT_SENTINEL_THREAT_OUT%' THEN 'threat_out'
+                    WHEN message LIKE '%FLINT_SENTINEL_THREAT_IN%' THEN 'threat_in'
+                    WHEN message LIKE '%FLINT_SENTINEL_IPBLOCK_IN%' THEN 'ip_block_in'
+                    WHEN message LIKE '%FLINT_SENTINEL_IPBLOCK%' THEN 'ip_block_out'
+                    ELSE 'wan_drop'
+                END AS kind,
+                src_ip,
+                dst_ip,
+                proto,
+                COUNT(*) AS hits,
+                MAX(ts) AS last_ts,
+                MIN(ts) AS first_ts,
+                GROUP_CONCAT(DISTINCT dst_port) AS ports_csv
+            FROM syslog_events
+            WHERE {where}
+            GROUP BY kind, src_ip, dst_ip, proto
+            ORDER BY last_ts DESC
+            LIMIT 4000
+        """
+
+        healthcheck_dns_ips = {
+            "1.1.1.1",
+            "1.0.0.1",
+            "8.8.8.8",
+            "8.8.4.4",
+            "9.9.9.9",
+            "208.67.222.222",
+            "208.67.220.220",
+        }
+
+        def is_public_ipv4(val: str) -> bool:
+            if not val:
+                return False
+            try:
+                ip = ipaddress.IPv4Address(val)
+            except ValueError:
+                return False
+            return ip.is_global
+
+        # Merge by (remote_ip, direction, kind)
+        grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
+        observed_wan_ip = ""
+        total_blocked_hits = 0
+
+        async with self.conn.execute(sql, params) as cur:
+            for row in await cur.fetchall():
+                kind = row["kind"]
+                src_ip = (row["src_ip"] or "").strip()
+                dst_ip = (row["dst_ip"] or "").strip()
+                proto = (row["proto"] or "").upper().strip()
+                hits = int(row["hits"] or 0)
+                last_ts = row["last_ts"] or ""
+                first_ts = row["first_ts"] or ""
+                ports_csv = row["ports_csv"] or ""
+
+                # Skip noisy router connectivity-check ICMP ping replies in all_wan mode
+                if kind == "wan_drop" and proto == "ICMP" and src_ip in healthcheck_dns_ips:
+                    if not observed_wan_ip and is_public_ipv4(dst_ip):
+                        observed_wan_ip = dst_ip
+                    continue
+
+                if kind in ("threat_out", "ip_block_out"):
+                    remote_ip = dst_ip
+                    lan_ip = src_ip
+                    direction = "outbound"
+                else:
+                    remote_ip = src_ip
+                    lan_ip = ""
+                    direction = "inbound"
+                    if not observed_wan_ip and is_public_ipv4(dst_ip):
+                        observed_wan_ip = dst_ip
+
+                if not is_public_ipv4(remote_ip):
+                    continue
+
+                total_blocked_hits += hits
+                key = (remote_ip, direction, kind)
+                entry = grouped.get(key)
+                if entry is None:
+                    entry = {
+                        "ip": remote_ip,
+                        "direction": direction,
+                        "kind": kind,
+                        "hits": 0,
+                        "last_ts": last_ts,
+                        "first_ts": first_ts,
+                        "ports": set(),
+                        "protos": set(),
+                        "lan_ips": set(),
+                    }
+                    grouped[key] = entry
+
+                entry["hits"] += hits
+                if last_ts > entry["last_ts"]:
+                    entry["last_ts"] = last_ts
+                if first_ts and (not entry["first_ts"] or first_ts < entry["first_ts"]):
+                    entry["first_ts"] = first_ts
+                if proto:
+                    entry["protos"].add(proto)
+                if lan_ip:
+                    entry["lan_ips"].add(lan_ip)
+                if ports_csv:
+                    for p in ports_csv.split(","):
+                        p = p.strip()
+                        if p.isdigit():
+                            entry["ports"].add(int(p))
+
+        # Sort by most recent activity first (prioritizing threat blocks slightly in ties)
+        ordered = sorted(
+            grouped.values(),
+            key=lambda x: (x["last_ts"], x["hits"]),
+            reverse=True,
+        )
+        total_unique_ips = len({x["ip"] for x in ordered})
+
+        items: list[dict[str, Any]] = []
+        for x in ordered[:limit]:
+            items.append(
+                {
+                    "ip": x["ip"],
+                    "direction": x["direction"],
+                    "kind": x["kind"],
+                    "hits": x["hits"],
+                    "last_ts": x["last_ts"],
+                    "first_ts": x["first_ts"],
+                    "ports": sorted(x["ports"])[:8],
+                    "protos": sorted(x["protos"]),
+                    "lan_ips": sorted(x["lan_ips"])[:4],
+                }
+            )
+
+        return {
+            "items": items,
+            "total_hits": total_blocked_hits,
+            "total_unique_ips": total_unique_ips,
+            "observed_wan_ip": observed_wan_ip,
+        }
