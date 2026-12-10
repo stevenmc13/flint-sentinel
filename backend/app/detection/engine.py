@@ -33,9 +33,15 @@ SUSPICIOUS_OUTBOUND_PORTS = {
 VPN_PORTS_LABELS = {
     500: "IKE/IPSec VPN",
     1194: "OpenVPN",
+    1195: "OpenVPN Alt",
+    1196: "OpenVPN Alt",
+    1197: "OpenVPN Alt",
+    1198: "OpenVPN Alt",
+    1443: "Surfshark/OpenVPN Alt",
     1701: "L2TP VPN",
     1723: "PPTP VPN",
     2408: "Cloudflare WARP",
+    3433: "Surfshark/UDP VPN",
     4443: "SSL/OpenVPN Alt",
     4500: "IPSec NAT-T VPN",
     4501: "GlobalProtect IPSec",
@@ -73,6 +79,8 @@ VPN_DNS_PATTERNS: list[tuple[str, str]] = [
     ("tailscale.com", "Tailscale"),
     ("cloudflareclient.com", "Cloudflare WARP"),
     ("surfshark", "Surfshark VPN"),
+    ("uymgg1.com", "Surfshark VPN API"),
+    ("shark-tech.net", "Surfshark VPN"),
     ("nordvpn", "NordVPN"),
     ("protonvpn", "ProtonVPN"),
     ("mullvad.net", "Mullvad VPN"),
@@ -134,8 +142,10 @@ def _is_consumer_quic_cdn(ip_str: str) -> bool:
     return any(ip in net for net in CONSUMER_QUIC_CDN_NETS)
 
 
-def detect_dtls_ssl_vpn_by_ip(connections: list[dict[str, Any]]) -> dict[str, set[str]]:
-    """Detect Cisco Secure Client / SSL+DTLS VPNs (both full-tunnel and split-tunnel)."""
+def _detect_dtls_ssl_vpn_details(
+    connections: list[dict[str, Any]],
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Detect Cisco Secure Client / SSL+DTLS VPNs, returning (labels_by_src, gateways_by_src)."""
     ext_ips_by_src: dict[str, set[str]] = defaultdict(set)
     tcp443_by_src: dict[str, set[str]] = defaultdict(set)
     udp443_by_src: dict[str, set[str]] = defaultdict(set)
@@ -159,14 +169,16 @@ def detect_dtls_ssl_vpn_by_ip(connections: list[dict[str, Any]]) -> dict[str, se
                 udp443_assured_by_src[src].add(dst)
 
     detected: dict[str, set[str]] = {}
+    gateways_by_src: dict[str, set[str]] = {}
     confirmed_gateways: set[str] = set()
 
     for src, ext_ips in ext_ips_by_src.items():
-        # 1. Full-tunnel DTLS+TLS signature (low direct external fanout)
-        both = tcp443_by_src.get(src, set()) & udp443_by_src.get(src, set())
+        # 1. Full-tunnel DTLS+TLS signature (low direct external fanout, excluding consumer QUIC CDNs)
+        both = {gw for gw in (tcp443_by_src.get(src, set()) & udp443_by_src.get(src, set())) if not _is_consumer_quic_cdn(gw)}
         if both and len(ext_ips) <= 12:
             for gw in sorted(both):
                 confirmed_gateways.add(gw)
+                gateways_by_src.setdefault(src, set()).add(gw)
                 detected.setdefault(src, set()).add(f"SSL/DTLS VPN Tunnel ({gw}:443 TCP+UDP)")
             continue
 
@@ -175,6 +187,7 @@ def detect_dtls_ssl_vpn_by_ip(connections: list[dict[str, Any]]) -> dict[str, se
         for gw in sorted(both_assured):
             if not _is_consumer_quic_cdn(gw):
                 confirmed_gateways.add(gw)
+                gateways_by_src.setdefault(src, set()).add(gw)
                 detected.setdefault(src, set()).add(f"Split-Tunnel SSL/DTLS VPN ({gw}:443 TCP+UDP)")
 
     # 3. Cross-device shared gateway propagation (e.g., two work laptops connected to the same corporate VPN IP)
@@ -182,10 +195,93 @@ def detect_dtls_ssl_vpn_by_ip(connections: list[dict[str, Any]]) -> dict[str, se
         for src in ext_ips_by_src:
             active_443 = tcp443_by_src.get(src, set()) | udp443_by_src.get(src, set())
             for gw in sorted(active_443 & confirmed_gateways):
+                gateways_by_src.setdefault(src, set()).add(gw)
                 if src not in detected or not any(gw in lbl for lbl in detected[src]):
                     detected.setdefault(src, set()).add(f"Corporate VPN Gateway ({gw}:443)")
 
+    return detected, gateways_by_src
+
+
+def detect_dtls_ssl_vpn_by_ip(connections: list[dict[str, Any]]) -> dict[str, set[str]]:
+    """Detect Cisco Secure Client / SSL+DTLS VPNs (both full-tunnel and split-tunnel)."""
+    detected, _ = _detect_dtls_ssl_vpn_details(connections)
     return detected
+
+
+NON_VPN_UDP_INFRA_PORTS = {53, 67, 68, 123, 443, 1900, 3478, 5353, 19302}
+
+
+def _detect_custom_udp_vpn_details(
+    connections: list[dict[str, Any]],
+    *,
+    vpn_dns_clients: set[str] | None = None,
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Detect active WireGuard/OpenVPN tunnels running on dynamic/non-standard UDP ports."""
+    ext_ips_by_src: dict[str, set[str]] = defaultdict(set)
+    candidate_udp_by_src: dict[str, list[tuple[str, int]]] = defaultdict(list)
+
+    for c in connections:
+        src = c.get("src_ip") or ""
+        dst = c.get("dst_ip") or ""
+        dport = c.get("dst_port")
+        proto = (c.get("proto") or "").lower()
+        assured = bool(c.get("assured", False))
+        if not src or not dst or not is_private_ip(src) or is_private_ip(dst):
+            continue
+        ext_ips_by_src[src].add(dst)
+        if (
+            proto == "udp"
+            and assured
+            and dport is not None
+            and dport not in NON_VPN_UDP_INFRA_PORTS
+            and not _is_consumer_quic_cdn(dst)
+        ):
+            candidate_udp_by_src[src].append((dst, int(dport)))
+
+    dns_clients = vpn_dns_clients or set()
+    labels_by_src: dict[str, set[str]] = {}
+    gateways_by_src: dict[str, set[str]] = {}
+
+    for src, flows in candidate_udp_by_src.items():
+        # Full-tunnel VPN signature (very few direct external IPs because traffic goes through the tunnel)
+        # OR device recently queried a commercial VPN provider domain
+        if len(ext_ips_by_src.get(src, set())) <= 6 or src in dns_clients:
+            for dst, dport in flows:
+                gateways_by_src.setdefault(src, set()).add(dst)
+                labels_by_src.setdefault(src, set()).add(f"Dynamic UDP VPN Tunnel ({dst}:{dport})")
+
+    return labels_by_src, gateways_by_src
+
+
+def detect_udp_vpn_tunnels_by_ip(
+    connections: list[dict[str, Any]],
+    *,
+    vpn_dns_clients: set[str] | None = None,
+) -> dict[str, set[str]]:
+    labels, _ = _detect_custom_udp_vpn_details(connections, vpn_dns_clients=vpn_dns_clients)
+    return labels
+
+
+def extract_active_vpn_gateways_by_ip(
+    connections: list[dict[str, Any]],
+    *,
+    vpn_dns_clients: set[str] | None = None,
+) -> dict[str, set[str]]:
+    """Return remote public VPN gateway IPs currently connected from each private LAN client IP."""
+    _, gateways_by_src = _detect_dtls_ssl_vpn_details(connections)
+    _, udp_gateways = _detect_custom_udp_vpn_details(connections, vpn_dns_clients=vpn_dns_clients)
+    for src, gws in udp_gateways.items():
+        gateways_by_src.setdefault(src, set()).update(gws)
+    for c in connections:
+        src = c.get("src_ip") or ""
+        dst = c.get("dst_ip") or ""
+        dport = c.get("dst_port")
+        proto = (c.get("proto") or "").lower()
+        if not src or not dst or not is_private_ip(src) or is_private_ip(dst):
+            continue
+        if (dport in VPN_PORTS_LABELS or proto in VPN_PROTOCOLS_LABELS) and not _is_consumer_quic_cdn(dst):
+            gateways_by_src.setdefault(src, set()).add(dst)
+    return gateways_by_src
 
 
 def is_private_ip(ip_str: str) -> bool:

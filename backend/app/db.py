@@ -1002,3 +1002,32 @@ class Database:
             "total_unique_ips": total_unique_ips,
             "observed_wan_ip": observed_wan_ip,
         }
+
+    async def list_recent_vpn_blocked_dsts(self, src_ip: str, *, hours: int = 24) -> list[str]:
+        """Return public destination IPs that recently triggered FLINT_SENTINEL_VPN_BLOCK for src_ip."""
+        clean_ip = (src_ip or "").strip()
+        if not clean_ip:
+            return []
+        since_iso = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+        async with self.conn.execute(
+            """
+            SELECT DISTINCT dst_ip
+            FROM syslog_events
+            WHERE event_type = 'firewall'
+              AND src_ip = ?
+              AND ts >= ?
+              AND message LIKE '%FLINT_SENTINEL_VPN_BLOCK%'
+              AND dst_ip != ''
+            LIMIT 32
+            """,
+            (clean_ip, since_iso),
+        ) as cur:
+            out: list[str] = []
+            for row in await cur.fetchall():
+                dst = (row["dst_ip"] or "").strip()
+                try:
+                    if ipaddress.IPv4Address(dst).is_global:
+                        out.append(dst)
+                except ValueError:
+                    continue
+            return out

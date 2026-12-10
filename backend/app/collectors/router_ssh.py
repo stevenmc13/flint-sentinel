@@ -34,9 +34,10 @@ PUBLIC_DOH_IPS = [
     "45.90.30.0/24",
 ]
 
-VPN_UDP_PORTS = [500, 1194, 1701, 2408, 4500, 41641, 51820, 51821]
-VPN_TCP_PORTS = [1194, 1723]
+VPN_UDP_PORTS = [500, 1194, 1195, 1196, 1197, 1198, 1443, 1701, 2408, 3433, 4443, 4500, 4501, 10000, 10443, 41641, 51820, 51821]
+VPN_TCP_PORTS = [1194, 1443, 1723, 4443, 10443]
 ROUTER_ADMIN_PORTS = [22, 80, 443, 3000, 8080, 8443]
+IPV4_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
 
 ANTI_BYPASS_RULES_META = [
     {
@@ -305,6 +306,7 @@ class RouterSSHClient:
         vpn_blocked_macs: list[str],
         vpn_strict_macs: list[str],
         admin_blocked_macs: list[str],
+        vpn_blocked_gateways: dict[str, list[str]] | None = None,
     ) -> str:
         """Build an atomic nft -f - batch for per-device VPN & router-admin policies."""
         valid = lambda macs: sorted({m.lower().strip() for m in macs if MAC_RE.match(m.lower().strip())})
@@ -343,69 +345,93 @@ class RouterSSHClient:
             lines.append(f"add element inet flint_sentinel admin_blocked_macs {{ {', '.join(admin_blk)} }}")
 
         # Forward chain: VPN blocking rules
+        # Use TCP RST for TCP and ICMP Port Unreachable (reject) for UDP so active tunnels fail immediately instead of hanging silently
         if default_vpn_mode in ("deny", "deny_strict"):
             # Allowlist mode: block VPNs on all LAN clients EXCEPT vpn_allowed_macs
             if allowed:
                 lines.append("add rule inet flint_sentinel policy_forward iifname \"br-lan\" ether saddr @vpn_allowed_macs return")
             lines.append(
-                f"add rule inet flint_sentinel policy_forward iifname \"br-lan\" udp dport {{ {udp_ports} }} limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" drop"
+                f"add rule inet flint_sentinel policy_forward iifname \"br-lan\" udp dport {{ {udp_ports} }} limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" reject"
             )
             lines.append(
-                f"add rule inet flint_sentinel policy_forward iifname \"br-lan\" udp dport {{ {udp_ports} }} drop"
+                f"add rule inet flint_sentinel policy_forward iifname \"br-lan\" udp dport {{ {udp_ports} }} reject"
             )
             lines.append(
-                f"add rule inet flint_sentinel policy_forward iifname \"br-lan\" tcp dport {{ {tcp_ports} }} limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" drop"
+                f"add rule inet flint_sentinel policy_forward iifname \"br-lan\" tcp dport {{ {tcp_ports} }} limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" reject with tcp reset"
             )
             lines.append(
-                f"add rule inet flint_sentinel policy_forward iifname \"br-lan\" tcp dport {{ {tcp_ports} }} drop"
+                f"add rule inet flint_sentinel policy_forward iifname \"br-lan\" tcp dport {{ {tcp_ports} }} reject with tcp reset"
             )
             lines.append(
-                "add rule inet flint_sentinel policy_forward iifname \"br-lan\" ip protocol { esp, gre } limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" drop"
+                "add rule inet flint_sentinel policy_forward iifname \"br-lan\" meta l4proto { esp, gre } limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" reject"
             )
             lines.append(
-                "add rule inet flint_sentinel policy_forward iifname \"br-lan\" ip protocol { esp, gre } drop"
+                "add rule inet flint_sentinel policy_forward iifname \"br-lan\" meta l4proto { esp, gre } reject"
             )
             if default_vpn_mode == "deny_strict":
                 lines.append(
-                    "add rule inet flint_sentinel policy_forward iifname \"br-lan\" udp dport 443 limit rate 10/minute log prefix \"FLINT_SENTINEL_VPN_STRICT: \" drop"
+                    "add rule inet flint_sentinel policy_forward iifname \"br-lan\" udp dport 443 limit rate 10/minute log prefix \"FLINT_SENTINEL_VPN_STRICT: \" reject"
                 )
                 lines.append(
-                    "add rule inet flint_sentinel policy_forward iifname \"br-lan\" udp dport 443 drop"
+                    "add rule inet flint_sentinel policy_forward iifname \"br-lan\" udp dport 443 reject"
                 )
             elif strict:
                 lines.append(
-                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_strict_macs udp dport 443 limit rate 10/minute log prefix \"FLINT_SENTINEL_VPN_STRICT: \" drop"
+                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_strict_macs udp dport 443 limit rate 10/minute log prefix \"FLINT_SENTINEL_VPN_STRICT: \" reject"
                 )
                 lines.append(
-                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_strict_macs udp dport 443 drop"
+                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_strict_macs udp dport 443 reject"
                 )
         else:
             # Allow-by-default mode: only block MACs in vpn_blocked_macs / vpn_strict_macs
             if blocked:
                 lines.append(
-                    f"add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs udp dport {{ {udp_ports} }} limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" drop"
+                    f"add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs udp dport {{ {udp_ports} }} limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" reject"
                 )
                 lines.append(
-                    f"add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs udp dport {{ {udp_ports} }} drop"
+                    f"add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs udp dport {{ {udp_ports} }} reject"
                 )
                 lines.append(
-                    f"add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs tcp dport {{ {tcp_ports} }} limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" drop"
+                    f"add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs tcp dport {{ {tcp_ports} }} limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" reject with tcp reset"
                 )
                 lines.append(
-                    f"add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs tcp dport {{ {tcp_ports} }} drop"
+                    f"add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs tcp dport {{ {tcp_ports} }} reject with tcp reset"
                 )
                 lines.append(
-                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs ip protocol { esp, gre } limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" drop"
+                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs meta l4proto { esp, gre } limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" reject"
                 )
                 lines.append(
-                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs ip protocol { esp, gre } drop"
+                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs meta l4proto { esp, gre } reject"
                 )
             if strict:
                 lines.append(
-                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_strict_macs udp dport 443 limit rate 10/minute log prefix \"FLINT_SENTINEL_VPN_STRICT: \" drop"
+                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_strict_macs udp dport 443 limit rate 10/minute log prefix \"FLINT_SENTINEL_VPN_STRICT: \" reject"
                 )
                 lines.append(
-                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_strict_macs udp dport 443 drop"
+                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_strict_macs udp dport 443 reject"
+                )
+
+        # Block detected active VPN gateway IPs (e.g. SSL/DTLS VPNs over TCP/UDP 443 or dynamic UDP ports) per blocked MAC
+        if vpn_blocked_gateways:
+            for raw_mac in sorted(vpn_blocked_gateways.keys()):
+                mac = raw_mac.lower().strip()
+                if not MAC_RE.match(mac) or mac in allowed:
+                    continue
+                gws = sorted({g.strip() for g in (vpn_blocked_gateways[raw_mac] or []) if IPV4_RE.match(g.strip())})
+                if not gws:
+                    continue
+                gw_expr = gws[0] if len(gws) == 1 else f"{{ {', '.join(gws)} }}"
+                lines.append(
+                    f"add rule inet flint_sentinel policy_forward ether saddr {mac} ip daddr {gw_expr} meta l4proto tcp limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" reject with tcp reset"
+                )
+                lines.append(
+                    f"add rule inet flint_sentinel policy_forward ether saddr {mac} ip daddr {gw_expr} meta l4proto tcp reject with tcp reset"
+                )
+                lines.append(
+                    f"add rule inet flint_sentinel policy_forward ether saddr {mac} ip daddr {gw_expr} limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" reject"
+                )
+                lines.append(
+                    f"add rule inet flint_sentinel policy_forward ether saddr {mac} ip daddr {gw_expr} reject"
                 )
 
         # Input chain: block selected MACs from reaching router SSH / Admin UI / AdGuard UI
@@ -427,6 +453,7 @@ class RouterSSHClient:
         vpn_blocked_macs: list[str],
         vpn_strict_macs: list[str],
         admin_blocked_macs: list[str],
+        vpn_blocked_gateways: dict[str, list[str]] | None = None,
     ) -> dict[str, Any]:
         batch = self.build_policy_nft_batch(
             default_vpn_mode=default_vpn_mode,
@@ -434,6 +461,7 @@ class RouterSSHClient:
             vpn_blocked_macs=vpn_blocked_macs,
             vpn_strict_macs=vpn_strict_macs,
             admin_blocked_macs=admin_blocked_macs,
+            vpn_blocked_gateways=vpn_blocked_gateways,
         )
         await self.run("nft -f -", timeout=20, input_text=batch)
         return {
@@ -443,7 +471,78 @@ class RouterSSHClient:
             "vpn_blocked_count": len(vpn_blocked_macs),
             "vpn_strict_count": len(vpn_strict_macs),
             "admin_blocked_count": len(admin_blocked_macs),
+            "blocked_gateway_devices": len(vpn_blocked_gateways or {}),
         }
+
+    async def fetch_live_conntrack(self, src_ip: str = "") -> list[dict[str, Any]]:
+        """Read current conntrack flows on demand (optionally filtered to one LAN source IP)."""
+        clean_ip = (src_ip or "").strip()
+        if clean_ip and not IPV4_RE.match(clean_ip):
+            raise ValueError(f"Invalid IPv4 address: {src_ip}")
+        cmd = (
+            f"conntrack -L -s {clean_ip} 2>/dev/null || true"
+            if clean_ip
+            else "conntrack -L 2>/dev/null | head -n 1500 || true"
+        )
+        raw = await self.run(cmd, timeout=10)
+        connections: list[dict[str, Any]] = []
+        for line in raw.splitlines():
+            m = CONNTRACK_LINE_RE.search(line)
+            if not m:
+                continue
+            connections.append(
+                {
+                    "proto": m.group("proto"),
+                    "state": m.group("state") or "",
+                    "src_ip": m.group("src"),
+                    "dst_ip": m.group("dst"),
+                    "src_port": int(m.group("sport")) if m.group("sport") else None,
+                    "dst_port": int(m.group("dport")) if m.group("dport") else None,
+                    "assured": "[ASSURED]" in line,
+                }
+            )
+        return connections
+
+    @staticmethod
+    def build_conntrack_vpn_flush_script(targets: list[dict[str, Any]]) -> str:
+        """Build a safe shell script to terminate active VPN conntrack flows for blocked LAN IPs."""
+        udp_str = " ".join(str(p) for p in VPN_UDP_PORTS)
+        tcp_str = " ".join(str(p) for p in VPN_TCP_PORTS)
+        cmds: list[str] = []
+
+        for t in targets:
+            ip = (t.get("ip") or "").strip()
+            if not IPV4_RE.match(ip):
+                continue
+            strict = bool(t.get("strict"))
+            gws = sorted({g.strip() for g in (t.get("gateway_ips") or []) if IPV4_RE.match(g.strip())})
+
+            cmds.append(
+                f"for p in {udp_str}; do conntrack -D -s {ip} -p udp --dport $p 2>&1 || true; done"
+            )
+            cmds.append(
+                f"for p in {tcp_str}; do conntrack -D -s {ip} -p tcp --dport $p 2>&1 || true; done"
+            )
+            cmds.append(f"conntrack -D -s {ip} -p esp 2>&1 || true")
+            cmds.append(f"conntrack -D -s {ip} -p gre 2>&1 || true")
+            if strict:
+                cmds.append(f"conntrack -D -s {ip} -p udp --dport 443 2>&1 || true")
+            for gw in gws:
+                cmds.append(f"conntrack -D -s {ip} -d {gw} 2>&1 || true")
+                cmds.append(f"conntrack -D -s {gw} -d {ip} 2>&1 || true")
+
+        return "; ".join(cmds)
+
+    async def terminate_vpn_connections(self, targets: list[dict[str, Any]]) -> int:
+        """Flush active VPN conntrack entries on the Flint 3 to force existing tunnels to drop."""
+        script = self.build_conntrack_vpn_flush_script(targets)
+        if not script:
+            return 0
+        out = await self.run(script, timeout=20)
+        deleted = 0
+        for m in re.finditer(r"(\d+)\s+flow entries have been deleted", out):
+            deleted += int(m.group(1))
+        return deleted
 
     async def get_active_policy_rules_preview(self) -> str:
         try:

@@ -326,6 +326,28 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0
   grid-template-columns: 0.85fr 1.65fr;
   gap: 1rem;
   margin-top: 1rem;
+  align-items: stretch;
+}
+.map-breakdown-attacks {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.map-attacks-body {
+  position: relative;
+  flex: 1;
+  min-height: 260px;
+}
+.map-attacks-scroll {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+}
+.map-attacks-scroll thead th {
+  position: sticky;
+  top: 0;
+  background: var(--panel);
+  z-index: 1;
 }
 .country-bar-item {
   background: var(--panel-alt);
@@ -358,6 +380,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0
 }
 @media (max-width: 1024px) {
   .map-breakdown { grid-template-columns: 1fr; }
+  .map-attacks-scroll { position: static; max-height: 420px; }
 }
 @media (max-width: 1024px) {
   .mode-grid { grid-template-columns: 1fr; }

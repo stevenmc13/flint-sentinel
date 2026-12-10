@@ -156,6 +156,9 @@ async function loadDevices() {
         : d.is_known
           ? `<span class="pill ok">Trusted</span>`
           : `<span class="pill warn">Unknown</span>`;
+    const hostBadge = d.is_sentinel_host
+      ? ` <span class="pill iot" title="This machine is running Flint Sentinel and is protected from lockout/quarantine">This Host</span>`
+      : "";
     const randBadge = d.is_randomized_mac
       ? ` <span class="pill guest" title="Device is using a randomized / private Wi-Fi MAC address">Random MAC</span>`
       : "";
@@ -164,14 +167,16 @@ async function loadDevices() {
     if (d.friendly_name && d.hostname && d.friendly_name !== d.hostname) metaParts.push(`DHCP: ${d.hostname}`);
     if (d.notes) metaParts.push(d.notes);
     const subHost = metaParts.length ? `<span class="sub-host">${esc(metaParts.join(" · "))}</span>` : "";
-    const qBtn = d.is_quarantined
-      ? `<button class="btn-secondary" onclick="toggleQuarantine('${esc(d.mac)}', false)">Release</button>`
-      : `<button class="btn-danger" onclick="toggleQuarantine('${esc(d.mac)}', true)">Quarantine</button>`;
+    const qBtn = d.is_sentinel_host
+      ? `<button class="btn-secondary" disabled title="Protected: cannot quarantine the host running Flint Sentinel" style="opacity:0.55; cursor:not-allowed;">Protected</button>`
+      : d.is_quarantined
+        ? `<button class="btn-secondary" onclick="toggleQuarantine('${esc(d.mac)}', false)">Release</button>`
+        : `<button class="btn-danger" onclick="toggleQuarantine('${esc(d.mac)}', true)">Quarantine</button>`;
     return `
       <tr>
         <td>${statusPill}</td>
         <td>
-          <button class="device-link" onclick="openDeviceDrawer('${esc(d.mac)}')">${esc(d.display_name || "Unnamed")}</button>${randBadge}
+          <button class="device-link" onclick="openDeviceDrawer('${esc(d.mac)}')">${esc(d.display_name || "Unnamed")}</button>${hostBadge}${randBadge}
           ${subHost}
         </td>
         <td>${groupPill(d.group_tag)}</td>
@@ -261,13 +266,22 @@ function renderFirewallTable() {
         : eff === "blocked_strict"
           ? `<span class="pill danger">Blocked (Strict)</span>`
           : `<span class="pill warn">VPN Blocked</span>`;
-      const activeBadge = (d.active_vpn_tunnels && d.active_vpn_tunnels.length)
+      const hasActiveVpn = Boolean(d.active_vpn_tunnels && d.active_vpn_tunnels.length);
+      const hasRecentDns = Boolean(d.recent_vpn_dns && d.recent_vpn_dns.length);
+      const activeBadge = hasActiveVpn
         ? ` <span class="pill ${eff === "allowed" ? "iot" : "danger"}" title="${esc(d.active_vpn_tunnels.join(" · "))}">VPN Active</span>`
-        : "";
-      const activeDetail = (d.active_vpn_tunnels && d.active_vpn_tunnels.length)
-        ? `<span class="sub-host" style="color:#7dd3fc;">Detected: ${esc(d.active_vpn_tunnels.slice(0, 2).join(", "))}</span>`
-        : "";
+        : (hasRecentDns
+          ? ` <span class="pill muted" title="${esc(d.recent_vpn_dns.join(" · "))}">Recent VPN DNS</span>`
+          : "");
+      const activeDetail = hasActiveVpn
+        ? `<span class="sub-host" style="color:#7dd3fc;">Live tunnel: ${esc(d.active_vpn_tunnels.slice(0, 2).join(", "))}</span>`
+        : (hasRecentDns
+          ? `<span class="sub-host">Recent DNS (no live tunnel): ${esc(d.recent_vpn_dns.slice(0, 2).join(", "))}</span>`
+          : "");
       const vp = d.vpn_policy || "inherit";
+      const dropBtn = (eff !== "allowed" && hasActiveVpn)
+        ? ` <button type="button" class="btn-danger" title="Force-disconnect active VPN flows via conntrack" onclick="dropDeviceActiveVpn('${esc(d.mac)}', '${esc(d.display_name || d.mac)}')">Drop Tunnel</button>`
+        : "";
       return `
         <tr>
           <td>
@@ -277,13 +291,14 @@ function renderFirewallTable() {
           </td>
           <td>${groupPill(d.group_tag)}</td>
           <td>${effPill}</td>
-          <td>
+          <td style="display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;">
             <select onchange="updateDeviceVpnPolicy('${esc(d.mac)}', this.value)">
               <option value="inherit" ${vp === "inherit" ? "selected" : ""}>Inherit Default</option>
               <option value="allow" ${vp === "allow" ? "selected" : ""}>Allow VPN</option>
               <option value="block" ${vp === "block" ? "selected" : ""}>Block VPNs</option>
               <option value="block_strict" ${vp === "block_strict" ? "selected" : ""}>Block VPNs (Strict + UDP/443)</option>
             </select>
+            ${dropBtn}
           </td>
         </tr>
       `;
@@ -499,21 +514,30 @@ function renderFirewallAdminTable() {
     tbody.innerHTML = `<tr><td colspan="3" class="muted-text">No active devices found.</td></tr>`;
     return;
   }
-  tbody.innerHTML = list.map(d => `
+  tbody.innerHTML = list.map(d => {
+    const hostBadge = d.is_sentinel_host
+      ? ` <span class="pill iot" title="This machine is running Flint Sentinel and cannot be locked out">This Host</span>`
+      : "";
+    const controlCell = d.is_sentinel_host
+      ? `<label class="checkbox-label" title="Self-protection: cannot lock out the host running Flint Sentinel">
+           <input type="checkbox" disabled />
+           <span class="pill ok">Protected (This Host)</span>
+         </label>`
+      : `<label class="checkbox-label">
+           <input type="checkbox" ${d.block_router_admin ? "checked" : ""} onchange="toggleDeviceAdminBlock('${esc(d.mac)}', '${esc(d.display_name || d.mac)}', this.checked, this)" />
+           <span class="pill ${d.block_router_admin ? "danger" : "ok"}">${d.block_router_admin ? "Blocked" : "Allowed"}</span>
+         </label>`;
+    return `
     <tr>
       <td>
-        <button class="device-link" onclick="openDeviceDrawer('${esc(d.mac)}')">${esc(d.display_name || d.mac)}</button>
+        <button class="device-link" onclick="openDeviceDrawer('${esc(d.mac)}')">${esc(d.display_name || d.mac)}</button>${hostBadge}
         <span class="sub-host"><code>${esc(d.ip || "—")}</code></span>
       </td>
       <td>${groupPill(d.group_tag)}</td>
-      <td>
-        <label class="checkbox-label">
-          <input type="checkbox" ${d.block_router_admin ? "checked" : ""} onchange="toggleDeviceAdminBlock('${esc(d.mac)}', '${esc(d.display_name || d.mac)}', this.checked, this)" />
-          <span class="pill ${d.block_router_admin ? "danger" : "ok"}">${d.block_router_admin ? "Blocked" : "Allowed"}</span>
-        </label>
-      </td>
+      <td>${controlCell}</td>
     </tr>
-  `).join("");
+  `;
+  }).join("");
 }
 
 function renderFirewallRulesPage(data) {
@@ -644,12 +668,17 @@ window.setGlobalVpnMode = async (mode) => {
   }
   showToast("Updating global VPN policy on Flint 3...");
   try {
-    await api("/api/firewall/global-mode", {
+    const res = await api("/api/firewall/global-mode", {
       method: "POST",
       body: JSON.stringify({ default_vpn_mode: mode }),
     });
     await loadVpnPolicies();
-    showToast("Global VPN policy synced to Flint 3");
+    const dropped = (res.sync && res.sync.terminated_flows) || 0;
+    showToast(
+      dropped > 0
+        ? `Global VPN policy synced — terminated ${dropped} active tunnel flow(s)`
+        : "Global VPN policy synced to Flint 3"
+    );
   } catch (err) {
     showToast(`Error: ${err.message}`);
   }
@@ -657,21 +686,43 @@ window.setGlobalVpnMode = async (mode) => {
 
 window.updateDeviceVpnPolicy = async (mac, vpnPolicy) => {
   const syncDomains = document.getElementById("fw-sync-domains").checked;
-  showToast("Applying VPN policy on Flint 3...");
+  showToast(
+    vpnPolicy === "block" || vpnPolicy === "block_strict"
+      ? "Blocking VPN & terminating active tunnel flows on Flint 3..."
+      : "Applying VPN policy on Flint 3..."
+  );
   try {
     const res = await api(`/api/firewall/devices/${encodeURIComponent(mac)}`, {
       method: "PUT",
       body: JSON.stringify({ vpn_policy: vpnPolicy, sync_vpn_domains: syncDomains }),
     });
     await loadVpnPolicies();
+    const dropped = (res.sync && res.sync.terminated_flows) || 0;
+    const dropNote = dropped > 0 ? ` — terminated ${dropped} active flow(s)` : "";
     if (res.domain_sync_error) {
-      showToast(`Router updated (AdGuard domain note: ${res.domain_sync_error})`);
+      showToast(`Router updated${dropNote} (AdGuard domain note: ${res.domain_sync_error})`);
     } else {
-      showToast("VPN policy applied to Flint 3" + (syncDomains && vpnPolicy !== "inherit" ? " + AdGuard" : ""));
+      showToast("VPN policy applied to Flint 3" + (syncDomains && vpnPolicy !== "inherit" ? " + AdGuard" : "") + dropNote);
     }
   } catch (err) {
     showToast(`Error: ${err.message}`);
     await loadVpnPolicies();
+  }
+};
+
+window.dropDeviceActiveVpn = async (mac, name) => {
+  showToast(`Force-disconnecting active VPN on ${name}...`);
+  try {
+    const res = await api(`/api/firewall/devices/${encodeURIComponent(mac)}/drop-vpn`, { method: "POST" });
+    await loadVpnPolicies();
+    const dropped = (res.sync && res.sync.terminated_flows) || 0;
+    showToast(
+      dropped > 0
+        ? `Terminated ${dropped} active VPN flow(s) for ${name}`
+        : `Refreshed VPN block rules for ${name} (no active flows left in conntrack)`
+    );
+  } catch (err) {
+    showToast(`Error: ${err.message}`);
   }
 };
 
@@ -951,12 +1002,22 @@ async function loadDeviceDrawer(mac) {
   document.getElementById("prof-known").checked = Boolean(d.is_known);
 
   const qBtn = document.getElementById("prof-quarantine-btn");
-  qBtn.textContent = d.is_quarantined ? "Release Quarantine" : "Quarantine Device";
-  qBtn.className = d.is_quarantined ? "btn-secondary" : "btn-danger";
-  qBtn.onclick = async () => {
-    await window.toggleQuarantine(d.mac, !d.is_quarantined);
-    if (activeDrawerMac === d.mac) await loadDeviceDrawer(d.mac);
-  };
+  if (d.is_sentinel_host) {
+    qBtn.textContent = "Protected (This Host)";
+    qBtn.className = "btn-secondary";
+    qBtn.disabled = true;
+    qBtn.title = "Self-protection: cannot quarantine the host running Flint Sentinel";
+    qBtn.onclick = null;
+  } else {
+    qBtn.disabled = false;
+    qBtn.title = "";
+    qBtn.textContent = d.is_quarantined ? "Release Quarantine" : "Quarantine Device";
+    qBtn.className = d.is_quarantined ? "btn-secondary" : "btn-danger";
+    qBtn.onclick = async () => {
+      await window.toggleQuarantine(d.mac, !d.is_quarantined);
+      if (activeDrawerMac === d.mac) await loadDeviceDrawer(d.mac);
+    };
+  }
 
   document.getElementById("dkpi-dns").textContent = s.dns_total;
   document.getElementById("dkpi-blocked").textContent = s.dns_blocked;
@@ -1412,9 +1473,14 @@ document.getElementById("fwadmin-active-only").addEventListener("change", render
 document.getElementById("fw-sync-btn").addEventListener("click", async () => {
   showToast("Syncing VPN policies to Flint 3...");
   try {
-    await api("/api/firewall/sync", { method: "POST" });
+    const res = await api("/api/firewall/sync", { method: "POST" });
     await loadVpnPolicies();
-    showToast("VPN policies synced to Flint 3");
+    const dropped = (res.sync && res.sync.terminated_flows) || 0;
+    showToast(
+      dropped > 0
+        ? `VPN policies synced — terminated ${dropped} active tunnel flow(s)`
+        : "VPN policies synced to Flint 3"
+    );
   } catch (err) {
     showToast(`Error: ${err.message}`);
   }

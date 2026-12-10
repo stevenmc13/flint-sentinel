@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import secrets
 from contextlib import asynccontextmanager
@@ -21,11 +22,15 @@ from .detection.engine import (
     DetectionEngine,
     VPN_PORTS_LABELS,
     VPN_PROTOCOLS_LABELS,
+    _is_consumer_quic_cdn,
     detect_dtls_ssl_vpn_by_ip,
+    detect_udp_vpn_tunnels_by_ip,
     detect_vpn_domain_label,
+    extract_active_vpn_gateways_by_ip,
 )
 from .threat_intel import ThreatIntelManager
 from .geoip import GeoIPService
+from .host_guard import is_sentinel_host
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("flint-sentinel")
@@ -62,7 +67,7 @@ async def handle_syslog_event(ev: dict[str, Any]) -> None:
         logger.warning("Failed to process syslog event: %s", exc)
 
 
-async def poll_router_once() -> None:
+async def poll_router_once(*, allow_auto_drop: bool = True) -> None:
     snap = await state.ssh.collect_snapshot()
     state.router_status = {
         "ok": snap.ok,
@@ -76,6 +81,11 @@ async def poll_router_once() -> None:
         state.live_connections = snap.connections
         state.active_macs = {d["mac"].lower() for d in snap.devices}
         await state.engine.process_router_snapshot(snap.devices, snap.connections, snap.quarantined_macs)
+        if allow_auto_drop:
+            try:
+                await _auto_enforce_blocked_vpns()
+            except Exception as exc:
+                logger.debug("Auto VPN enforcement check skipped: %s", exc)
 
 
 async def poll_adguard_once() -> None:
@@ -314,7 +324,70 @@ FIREWALL_RULE_TEMPLATES: list[dict[str, Any]] = [
 ]
 
 
-async def _sync_firewall_policies_to_router() -> dict[str, Any]:
+def _effective_vpn_mode(device_policy: str, global_mode: str) -> str:
+    vp = device_policy or "inherit"
+    if vp == "allow":
+        return "allowed"
+    if vp == "block":
+        return "blocked"
+    if vp == "block_strict":
+        return "blocked_strict"
+    if global_mode == "deny_strict":
+        return "blocked_strict"
+    if global_mode == "deny":
+        return "blocked"
+    return "allowed"
+
+
+async def _load_blocked_vpn_gateways() -> dict[str, list[str]]:
+    raw = await state.db.get_meta("blocked_vpn_gateways")
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+async def _recent_vpn_dns_clients(hours: int = 12) -> set[str]:
+    clients: set[str] = set()
+    for client_ip, domain in await state.db.list_recent_dns_pairs(hours=hours):
+        if detect_vpn_domain_label(domain):
+            clients.add(client_ip)
+    return clients
+
+
+async def _auto_enforce_blocked_vpns() -> None:
+    """If a VPN-blocked device establishes a tunnel on a dynamic port/gateway, automatically block & drop it."""
+    mode = (await state.db.get_meta("default_vpn_mode")) or "allow"
+    devices = await state.db.list_devices()
+    blocked_by_ip: dict[str, dict[str, Any]] = {}
+    for d in devices:
+        eff = _effective_vpn_mode(d.get("vpn_policy") or "inherit", mode)
+        if eff != "allowed" and d.get("ip"):
+            blocked_by_ip[d["ip"]] = d
+    if not blocked_by_ip or not state.live_connections:
+        return
+
+    vpn_dns_clients = await _recent_vpn_dns_clients(hours=12)
+    active_gws = extract_active_vpn_gateways_by_ip(state.live_connections, vpn_dns_clients=vpn_dns_clients)
+    offending_macs: set[str] = set()
+    for ip, dev in blocked_by_ip.items():
+        if active_gws.get(ip):
+            offending_macs.add(dev["mac"].lower())
+
+    if offending_macs:
+        logger.info("Auto-dropping active VPN tunnel(s) on blocked MAC(s): %s", ", ".join(sorted(offending_macs)))
+        await _sync_firewall_policies_to_router(drop_macs=offending_macs, allow_poll=False)
+
+
+async def _sync_firewall_policies_to_router(
+    *,
+    drop_macs: set[str] | None = None,
+    drop_all_blocked: bool = False,
+    allow_poll: bool = True,
+) -> dict[str, Any]:
     mode = (await state.db.get_meta("default_vpn_mode")) or "allow"
     devices = await state.db.list_devices()
     vpn_allowed: list[str] = []
@@ -322,9 +395,13 @@ async def _sync_firewall_policies_to_router() -> dict[str, Any]:
     vpn_strict: list[str] = []
     admin_blocked: list[str] = []
 
+    blocked_devices: list[dict[str, Any]] = []
+    allowed_mac_set: set[str] = set()
+
     for d in devices:
-        mac = d["mac"]
+        mac = d["mac"].lower()
         vp = d.get("vpn_policy") or "inherit"
+        eff = _effective_vpn_mode(vp, mode)
         if vp == "allow":
             vpn_allowed.append(mac)
         elif vp == "block":
@@ -333,15 +410,99 @@ async def _sync_firewall_policies_to_router() -> dict[str, Any]:
             vpn_blocked.append(mac)
             vpn_strict.append(mac)
         if d.get("block_router_admin"):
-            admin_blocked.append(mac)
+            if is_sentinel_host(mac=mac, ip=d.get("ip") or ""):
+                logger.warning("Self-protection: skipped admin lockout for Flint Sentinel host %s (%s)", mac, d.get("ip") or "")
+                await state.db.update_device_flags(mac, block_router_admin=False)
+            else:
+                admin_blocked.append(mac)
 
-    return await state.ssh.sync_firewall_policies(
+        if eff == "allowed":
+            allowed_mac_set.add(mac)
+        else:
+            blocked_devices.append({**d, "mac": mac, "effective_vpn": eff})
+
+    # Load persisted blocked VPN gateway IPs and clear any device that is now allowed
+    blocked_gateways = await _load_blocked_vpn_gateways()
+    for mac in list(blocked_gateways.keys()):
+        if mac.lower() in allowed_mac_set:
+            blocked_gateways.pop(mac, None)
+
+    target_macs = {m.lower() for m in (drop_macs or set())}
+    targets_to_drop = [
+        d for d in blocked_devices if drop_all_blocked or d["mac"] in target_macs
+    ]
+
+    newly_detected_gateways: list[str] = []
+    if targets_to_drop:
+        # Grab fresh conntrack flows from the router so newly connected tunnels are caught immediately
+        conns = list(state.live_connections)
+        try:
+            if len(targets_to_drop) == 1 and targets_to_drop[0].get("ip"):
+                fresh = await state.ssh.fetch_live_conntrack(src_ip=targets_to_drop[0]["ip"])
+            else:
+                fresh = await state.ssh.fetch_live_conntrack()
+            if fresh:
+                conns = conns + fresh
+        except Exception as exc:
+            logger.debug("Live conntrack fetch before VPN drop failed: %s", exc)
+
+        vpn_dns_clients = await _recent_vpn_dns_clients(hours=12)
+        gateways_by_ip = extract_active_vpn_gateways_by_ip(conns, vpn_dns_clients=vpn_dns_clients)
+        for d in targets_to_drop:
+            ip = d.get("ip") or ""
+            found_set = set(gateways_by_ip.get(ip, set()))
+            # Also harvest any VPN server IPs that previously triggered FLINT_SENTINEL_VPN_BLOCK
+            # (prevents VPN apps like Surfshark from pivoting from port 51820/500 to dynamic ports on the same IP)
+            for prev_dst in await state.db.list_recent_vpn_blocked_dsts(ip, hours=24):
+                if not _is_consumer_quic_cdn(prev_dst):
+                    found_set.add(prev_dst)
+            found = sorted(found_set)
+            if found:
+                existing = set(blocked_gateways.get(d["mac"], []))
+                merged = sorted(existing | found_set)[:24]
+                blocked_gateways[d["mac"]] = merged
+                newly_detected_gateways.extend(found)
+
+    await state.db.set_meta("blocked_vpn_gateways", json.dumps(blocked_gateways))
+
+    active_blocked_gateways = {
+        mac: gws for mac, gws in blocked_gateways.items() if mac.lower() not in allowed_mac_set and gws
+    }
+
+    res = await state.ssh.sync_firewall_policies(
         default_vpn_mode=mode,
         vpn_allowed_macs=vpn_allowed,
         vpn_blocked_macs=vpn_blocked,
         vpn_strict_macs=vpn_strict,
         admin_blocked_macs=admin_blocked,
+        vpn_blocked_gateways=active_blocked_gateways,
     )
+
+    terminated_flows = 0
+    if targets_to_drop:
+        flush_targets = [
+            {
+                "ip": d.get("ip") or "",
+                "strict": d["effective_vpn"] == "blocked_strict",
+                "gateway_ips": active_blocked_gateways.get(d["mac"], []),
+            }
+            for d in targets_to_drop
+            if d.get("ip")
+        ]
+        if flush_targets:
+            try:
+                terminated_flows = await state.ssh.terminate_vpn_connections(flush_targets)
+            except Exception as exc:
+                logger.warning("Failed to flush active VPN conntrack flows: %s", exc)
+        if allow_poll and terminated_flows > 0:
+            try:
+                await poll_router_once(allow_auto_drop=False)
+            except Exception:
+                pass
+
+    res["terminated_flows"] = terminated_flows
+    res["blocked_gateways"] = sorted(set(newly_detected_gateways))
+    return res
 
 
 @app.get("/api/health")
@@ -395,6 +556,7 @@ async def list_devices(
     devices = await state.db.list_devices(group_tag=group_tag, search=search)
     for d in devices:
         d["is_online"] = d["mac"] in state.active_macs if state.active_macs else True
+        d["is_sentinel_host"] = is_sentinel_host(mac=d["mac"], ip=d.get("ip") or "")
     if active_only and state.active_macs:
         devices = [d for d in devices if d["is_online"]]
     return {"devices": devices}
@@ -411,6 +573,8 @@ async def device_timeline(mac: str, limit: int = Query(80, ge=10, le=300)) -> di
     timeline = await state.db.get_device_timeline(mac, state.live_connections, limit=limit)
     if timeline is None:
         raise HTTPException(status_code=404, detail="Device not found")
+    dev = timeline.get("device") or {}
+    dev["is_sentinel_host"] = is_sentinel_host(mac=dev.get("mac") or "", ip=dev.get("ip") or "")
     return timeline
 
 
@@ -433,6 +597,12 @@ async def update_device(mac: str, body: DeviceUpdatePayload) -> dict[str, Any]:
 
 @app.post("/api/devices/{mac}/quarantine")
 async def quarantine_device(mac: str) -> dict[str, Any]:
+    dev = await state.db.get_device(mac)
+    if is_sentinel_host(mac=mac, ip=(dev or {}).get("ip") or ""):
+        raise HTTPException(
+            status_code=400,
+            detail="Self-protection: cannot quarantine the host running Flint Sentinel.",
+        )
     try:
         await state.ssh.quarantine_mac(mac)
         await state.db.update_device_flags(mac, is_quarantined=True)
@@ -716,8 +886,10 @@ async def get_firewall_policies() -> dict[str, Any]:
     mode = (await state.db.get_meta("default_vpn_mode")) or "allow"
     devices = await state.db.list_devices()
 
-    # Spot devices currently holding active VPN-port/protocol conntrack flows OR recent VPN gateway DNS lookups
-    vpn_signals_by_ip: dict[str, set[str]] = {}
+    # Separate live active conntrack VPN tunnels from historical 12h VPN DNS lookups
+    live_vpn_tunnels_by_ip: dict[str, set[str]] = {}
+    recent_vpn_dns_by_ip: dict[str, set[str]] = {}
+
     for c in state.live_connections:
         src = c.get("src_ip") or ""
         dport = c.get("dst_port")
@@ -725,17 +897,24 @@ async def get_firewall_policies() -> dict[str, Any]:
         if not src:
             continue
         if dport in VPN_PORTS_LABELS:
-            vpn_signals_by_ip.setdefault(src, set()).add(f"{VPN_PORTS_LABELS[dport]} (:{dport})")
+            live_vpn_tunnels_by_ip.setdefault(src, set()).add(f"{VPN_PORTS_LABELS[dport]} (:{dport})")
         elif proto in VPN_PROTOCOLS_LABELS:
-            vpn_signals_by_ip.setdefault(src, set()).add(VPN_PROTOCOLS_LABELS[proto])
+            live_vpn_tunnels_by_ip.setdefault(src, set()).add(VPN_PROTOCOLS_LABELS[proto])
 
     for src, labels in detect_dtls_ssl_vpn_by_ip(state.live_connections).items():
-        vpn_signals_by_ip.setdefault(src, set()).update(labels)
+        live_vpn_tunnels_by_ip.setdefault(src, set()).update(labels)
 
+    vpn_dns_clients: set[str] = set()
     for client_ip, domain in await state.db.list_recent_dns_pairs(hours=12):
         label = detect_vpn_domain_label(domain)
         if label:
-            vpn_signals_by_ip.setdefault(client_ip, set()).add(label)
+            vpn_dns_clients.add(client_ip)
+            recent_vpn_dns_by_ip.setdefault(client_ip, set()).add(label)
+
+    for src, labels in detect_udp_vpn_tunnels_by_ip(
+        state.live_connections, vpn_dns_clients=vpn_dns_clients
+    ).items():
+        live_vpn_tunnels_by_ip.setdefault(src, set()).update(labels)
 
     enriched_devices = []
     for d in devices:
@@ -748,12 +927,15 @@ async def get_firewall_policies() -> dict[str, Any]:
             effective = "blocked_strict"
         else:
             effective = "blocked_strict" if mode == "deny_strict" else ("blocked" if mode == "deny" else "allowed")
+        ip = d.get("ip") or ""
         enriched_devices.append(
             {
                 **d,
                 "is_online": d["mac"] in state.active_macs if state.active_macs else True,
+                "is_sentinel_host": is_sentinel_host(mac=d["mac"], ip=ip),
                 "effective_vpn": effective,
-                "active_vpn_tunnels": sorted(vpn_signals_by_ip.get(d.get("ip") or "", set()))[:6],
+                "active_vpn_tunnels": sorted(live_vpn_tunnels_by_ip.get(ip, set()))[:6],
+                "recent_vpn_dns": sorted(recent_vpn_dns_by_ip.get(ip, set()))[:4],
             }
         )
 
@@ -772,7 +954,7 @@ async def set_global_firewall_mode(body: GlobalFirewallModePayload) -> dict[str,
         raise HTTPException(status_code=400, detail="Mode must be 'allow', 'deny', or 'deny_strict'")
     await state.db.set_meta("default_vpn_mode", mode)
     try:
-        sync_res = await _sync_firewall_policies_to_router()
+        sync_res = await _sync_firewall_policies_to_router(drop_all_blocked=(mode != "allow"))
         return {"ok": True, "default_vpn_mode": mode, "sync": sync_res}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -783,6 +965,11 @@ async def update_device_firewall_policy(mac: str, body: DeviceFirewallPolicyPayl
     dev = await state.db.get_device(mac)
     if not dev:
         raise HTTPException(status_code=404, detail="Device not found")
+    if body.block_router_admin is True and is_sentinel_host(mac=dev["mac"], ip=dev.get("ip") or ""):
+        raise HTTPException(
+            status_code=400,
+            detail="Self-protection: cannot block Router Admin Access for the host running Flint Sentinel.",
+        )
     try:
         await state.db.update_device_flags(
             mac,
@@ -804,8 +991,11 @@ async def update_device_firewall_policy(mac: str, body: DeviceFirewallPolicyPayl
         except Exception as exc:
             domain_sync_error = str(exc)
 
+    should_drop = body.vpn_policy in ("block", "block_strict", "inherit")
     try:
-        sync_res = await _sync_firewall_policies_to_router()
+        sync_res = await _sync_firewall_policies_to_router(
+            drop_macs={dev["mac"]} if should_drop else None
+        )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Saved in DB, but Flint 3 nftables sync failed: {exc}") from exc
 
@@ -817,10 +1007,22 @@ async def update_device_firewall_policy(mac: str, body: DeviceFirewallPolicyPayl
     }
 
 
+@app.post("/api/firewall/devices/{mac}/drop-vpn")
+async def drop_device_active_vpn(mac: str) -> dict[str, Any]:
+    dev = await state.db.get_device(mac)
+    if not dev:
+        raise HTTPException(status_code=404, detail="Device not found")
+    try:
+        sync_res = await _sync_firewall_policies_to_router(drop_macs={dev["mac"]})
+        return {"ok": True, "mac": dev["mac"], "sync": sync_res}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.post("/api/firewall/sync")
 async def sync_firewall_policies_now() -> dict[str, Any]:
     try:
-        res = await _sync_firewall_policies_to_router()
+        res = await _sync_firewall_policies_to_router(drop_all_blocked=True)
         return {"ok": True, "sync": res}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -832,6 +1034,7 @@ async def get_firewall_rules() -> dict[str, Any]:
     devices = await state.db.list_devices()
     for d in devices:
         d["is_online"] = d["mac"] in state.active_macs if state.active_macs else True
+        d["is_sentinel_host"] = is_sentinel_host(mac=d["mac"], ip=d.get("ip") or "")
     return {
         **fw,
         "templates": FIREWALL_RULE_TEMPLATES,
@@ -851,6 +1054,20 @@ async def get_firewall_ruleset(source: str = Query("nft_compact")) -> dict[str, 
 
 @app.post("/api/firewall/rules")
 async def create_firewall_rule(body: CustomFirewallRulePayload) -> dict[str, Any]:
+    if (
+        body.target.strip().upper() in ("REJECT", "DROP")
+        and body.dest.strip().lower() in ("router", "")
+        and (body.src_mac.strip() or body.src_ip.strip())
+    ):
+        resolved_ip = body.src_ip.strip()
+        if not resolved_ip and body.src_mac.strip():
+            dev = await state.db.get_device(body.src_mac.strip())
+            resolved_ip = (dev or {}).get("ip") or ""
+        if is_sentinel_host(mac=body.src_mac, ip=resolved_ip):
+            raise HTTPException(
+                status_code=400,
+                detail="Self-protection: cannot create a router-blocking rule targeting the host running Flint Sentinel.",
+            )
     section_id = f"fs_rule_{secrets.token_hex(4)}"
     try:
         fw = await state.ssh.create_custom_firewall_rule(
