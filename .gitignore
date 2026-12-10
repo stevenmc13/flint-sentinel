@@ -1,0 +1,30 @@
+# Secrets & local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+keys/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Database & local data
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/

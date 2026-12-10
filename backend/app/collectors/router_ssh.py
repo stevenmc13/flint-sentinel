@@ -1,0 +1,863 @@
+from __future__ import annotations
+
+import asyncio
+import re
+import warnings
+from dataclasses import dataclass, field
+from typing import Any
+
+warnings.filterwarnings("ignore", message="DSA is deprecated", category=UserWarning)
+try:
+    from cryptography.utils import CryptographyDeprecationWarning
+    warnings.filterwarnings("ignore", category=CryptographyDeprecationWarning)
+except Exception:
+    pass
+
+import asyncssh
+
+from ..config import settings
+
+MAC_RE = re.compile(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
+
+PUBLIC_DOH_IPS = [
+    "1.1.1.1",
+    "1.0.0.1",
+    "8.8.8.8",
+    "8.8.4.4",
+    "9.9.9.9",
+    "149.112.112.112",
+    "208.67.222.222",
+    "208.67.220.220",
+    "94.140.14.14",
+    "94.140.15.15",
+    "45.90.28.0/24",
+    "45.90.30.0/24",
+]
+
+VPN_UDP_PORTS = [500, 1194, 1701, 2408, 4500, 41641, 51820, 51821]
+VPN_TCP_PORTS = [1194, 1723]
+ROUTER_ADMIN_PORTS = [22, 80, 443, 3000, 8080, 8443]
+
+ANTI_BYPASS_RULES_META = [
+    {
+        "id": "force_dns",
+        "uci_section": "fs_force_dns",
+        "name": "Force LAN DNS (Port 53 -> AdGuard)",
+        "description": "Intercepts hardcoded external DNS (e.g. 8.8.8.8:53 or 1.1.1.1:53) and redirects it transparently to the Flint 3's AdGuard Home while preserving client IPs.",
+    },
+    {
+        "id": "block_dot",
+        "uci_section": "fs_block_dot",
+        "name": "Block DNS-over-TLS (Port 853)",
+        "description": "Rejects and logs outbound TCP/UDP port 853 from LAN clients (blocks Android Private DNS and DoT profiles).",
+    },
+    {
+        "id": "block_doh_ips",
+        "uci_section": "fs_block_doh_ips",
+        "name": "Block Direct-IP DoH Resolvers (Port 443)",
+        "description": "Rejects and logs LAN HTTPS connections to major public DoH resolver IPs (Cloudflare, Google, Quad9, OpenDNS, AdGuard, NextDNS) without affecting router upstream DNS.",
+    },
+    {
+        "id": "block_dns_v6",
+        "uci_section": "fs_block_dns_v6",
+        "name": "Block External IPv6 DNS (Ports 53 & 853)",
+        "description": "Prevents IPv6 DNS leaks by rejecting outbound LAN IPv6 traffic to ports 53 and 853.",
+    },
+]
+CONNTRACK_LINE_RE = re.compile(
+    r"^(?P<proto>\w+)\s+\d+\s+(?P<ttl>\d+)?\s*(?P<state>[A-Z_]+)?\s*"
+    r"src=(?P<src>\S+)\s+dst=(?P<dst>\S+)\s+"
+    r"(?:sport=(?P<sport>\d+)\s+dport=(?P<dport>\d+))?"
+)
+
+
+@dataclass
+class RouterSnapshot:
+    ok: bool = False
+    error: str = ""
+    devices: list[dict[str, Any]] = field(default_factory=list)
+    connections: list[dict[str, Any]] = field(default_factory=list)
+    quarantined_macs: list[str] = field(default_factory=list)
+
+
+class RouterSSHClient:
+    """Async SSH client for read-only telemetry and isolated nftables IPS controls."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+
+    async def run(self, command: str, timeout: int = 12, input_text: str | None = None) -> str:
+        key_path = settings.resolved_ssh_key_path
+        if not key_path.exists():
+            raise FileNotFoundError(f"SSH key not found: {key_path}")
+
+        async with self._lock:
+            async with asyncssh.connect(
+                host=settings.router_host,
+                port=settings.router_ssh_port,
+                username=settings.router_ssh_user,
+                client_keys=[str(key_path)],
+                known_hosts=None,
+                connect_timeout=timeout,
+            ) as conn:
+                result = await asyncio.wait_for(
+                    conn.run(command, input=input_text, check=False),
+                    timeout=timeout,
+                )
+                if result.exit_status != 0 and result.stderr:
+                    raise RuntimeError(result.stderr.strip())
+                return result.stdout or ""
+
+    async def collect_snapshot(self) -> RouterSnapshot:
+        cmd = (
+            "echo '===DHCP==='; cat /tmp/dhcp.leases 2>/dev/null || true; "
+            "echo '===STATIC==='; uci show dhcp 2>/dev/null | grep -E '\\.(name|mac|ip)=' || true; "
+            "echo '===NEIGH==='; ip -4 neigh show 2>/dev/null || true; "
+            "echo '===CONNTRACK==='; conntrack -L 2>/dev/null | head -n 1500 || true; "
+            "echo '===QUARANTINE==='; nft list set inet flint_sentinel quarantined_macs 2>/dev/null || true"
+        )
+        try:
+            raw = await self.run(cmd, timeout=15)
+        except Exception as exc:
+            return RouterSnapshot(ok=False, error=str(exc))
+
+        sections: dict[str, list[str]] = {}
+        current = ""
+        for line in raw.splitlines():
+            if line.startswith("===") and line.endswith("==="):
+                current = line.strip("=")
+                sections[current] = []
+            elif current:
+                sections[current].append(line)
+
+        devices_by_mac: dict[str, dict[str, Any]] = {}
+
+        # Parse /etc/config/dhcp static host entries (name, mac, ip)
+        static_hosts: dict[str, dict[str, str]] = {}
+        for line in sections.get("STATIC", []):
+            # dhcp.@host[0].name='MyNAS'
+            m_st = re.match(r"^dhcp\.([^.=]+)\.(name|mac|ip)='?([^']*)'?$", line.strip())
+            if not m_st:
+                continue
+            sec, field, val = m_st.group(1), m_st.group(2), m_st.group(3).strip()
+            static_hosts.setdefault(sec, {})[field] = val
+        static_name_by_mac: dict[str, str] = {}
+        for info in static_hosts.values():
+            raw_macs = info.get("mac", "").lower().split()
+            name = info.get("name", "").strip()
+            if name:
+                for rm in raw_macs:
+                    if MAC_RE.match(rm):
+                        static_name_by_mac[rm] = name
+
+        # Parse /tmp/dhcp.leases: <expiry> <mac> <ip> <hostname> <clientid>
+        for line in sections.get("DHCP", []):
+            parts = line.split()
+            if len(parts) >= 4 and MAC_RE.match(parts[1]):
+                mac = parts[1].lower()
+                ip = parts[2]
+                hostname = "" if parts[3] == "*" else parts[3]
+                if not hostname and mac in static_name_by_mac:
+                    hostname = static_name_by_mac[mac]
+                devices_by_mac[mac] = {
+                    "mac": mac,
+                    "ip": ip,
+                    "hostname": hostname,
+                    "zone": "lan",
+                    "is_online": True,
+                }
+
+        # Parse ip -4 neigh show: <ip> dev <dev> lladdr <mac> <STATE>
+        for line in sections.get("NEIGH", []):
+            parts = line.split()
+            if "lladdr" not in parts:
+                continue
+            try:
+                ip = parts[0]
+                dev = parts[parts.index("dev") + 1] if "dev" in parts else "br-lan"
+                mac = parts[parts.index("lladdr") + 1].lower()
+                state = parts[-1]
+            except (ValueError, IndexError):
+                continue
+            if not MAC_RE.match(mac) or state in ("FAILED", "INCOMPLETE"):
+                continue
+
+            zone = "guest" if "guest" in dev else ("iot" if "iot" in dev else "lan")
+            is_reachable = state in ("REACHABLE", "DELAY", "PROBE")
+            existing = devices_by_mac.get(mac)
+            if existing:
+                if not existing["ip"]:
+                    existing["ip"] = ip
+                existing["zone"] = zone
+                if is_reachable:
+                    existing["is_online"] = True
+            else:
+                # Only add ARP-only entries if currently reachable OR has a static DHCP name
+                # (avoids polluting the list with dozens of dead STALE randomized MAC ghosts)
+                static_name = static_name_by_mac.get(mac, "")
+                if not is_reachable and not static_name:
+                    continue
+                devices_by_mac[mac] = {
+                    "mac": mac,
+                    "ip": ip,
+                    "hostname": static_name,
+                    "zone": zone,
+                    "is_online": is_reachable,
+                }
+
+        # Parse conntrack -L
+        connections: list[dict[str, Any]] = []
+        for line in sections.get("CONNTRACK", []):
+            m = CONNTRACK_LINE_RE.search(line)
+            if not m:
+                continue
+            proto = m.group("proto")
+            src = m.group("src")
+            dst = m.group("dst")
+            sport = int(m.group("sport")) if m.group("sport") else None
+            dport = int(m.group("dport")) if m.group("dport") else None
+            state = m.group("state") or ""
+            connections.append(
+                {
+                    "proto": proto,
+                    "state": state,
+                    "src_ip": src,
+                    "dst_ip": dst,
+                    "src_port": sport,
+                    "dst_port": dport,
+                    "assured": "[ASSURED]" in line,
+                }
+            )
+
+        # Parse quarantined MACs from nftables set
+        quarantined_macs = [
+            m.lower()
+            for m in re.findall(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", "\n".join(sections.get("QUARANTINE", [])))
+        ]
+
+        return RouterSnapshot(
+            ok=True,
+            devices=list(devices_by_mac.values()),
+            connections=connections,
+            quarantined_macs=sorted(set(quarantined_macs)),
+        )
+
+    async def ensure_ips_table(self) -> None:
+        """Create an isolated nftables table (inet flint_sentinel) without touching fw4 rules."""
+        script = (
+            "nft add table inet flint_sentinel; "
+            "nft add set inet flint_sentinel quarantined_macs '{ type ether_addr; }'; "
+            "nft add set inet flint_sentinel blocked_ips '{ type ipv4_addr; flags interval; }'; "
+            "nft add set inet flint_sentinel threat_ips '{ type ipv4_addr; flags interval; auto-merge; }'; "
+            "nft list chain inet flint_sentinel forward_guard >/dev/null 2>&1 || "
+            "nft add chain inet flint_sentinel forward_guard '{ type filter hook forward priority -10; policy accept; }'; "
+            "nft list chain inet flint_sentinel input_guard >/dev/null 2>&1 || "
+            "nft add chain inet flint_sentinel input_guard '{ type filter hook input priority -10; policy accept; }'; "
+            "nft list chain inet flint_sentinel forward_guard | grep -q 'ether saddr @quarantined_macs' || "
+            "nft add rule inet flint_sentinel forward_guard ether saddr @quarantined_macs log prefix '\"FLINT_SENTINEL_QUARANTINE: \"' drop; "
+            "nft list chain inet flint_sentinel forward_guard | grep -q 'ip daddr @blocked_ips' || "
+            "nft add rule inet flint_sentinel forward_guard ip daddr @blocked_ips log prefix '\"FLINT_SENTINEL_IPBLOCK: \"' drop; "
+            "nft list chain inet flint_sentinel input_guard | grep -q 'ip saddr @blocked_ips' || "
+            "nft add rule inet flint_sentinel input_guard ip saddr @blocked_ips log prefix '\"FLINT_SENTINEL_IPBLOCK_IN: \"' drop; "
+            "nft list chain inet flint_sentinel forward_guard | grep -q 'ip daddr @threat_ips' || "
+            "nft add rule inet flint_sentinel forward_guard ip daddr @threat_ips limit rate 30/minute log prefix '\"FLINT_SENTINEL_THREAT_OUT: \"' drop; "
+            "nft list chain inet flint_sentinel forward_guard | grep -q 'ip daddr @threat_ips drop' || "
+            "nft add rule inet flint_sentinel forward_guard ip daddr @threat_ips drop; "
+            "nft list chain inet flint_sentinel input_guard | grep -q 'ip saddr @threat_ips' || "
+            "nft add rule inet flint_sentinel input_guard ip saddr @threat_ips limit rate 10/minute log prefix '\"FLINT_SENTINEL_THREAT_IN: \"' drop; "
+            "nft list chain inet flint_sentinel input_guard | grep -q 'ip saddr @threat_ips drop' || "
+            "nft add rule inet flint_sentinel input_guard ip saddr @threat_ips drop"
+        )
+        await self.run(script, timeout=15)
+
+    async def sync_threat_ips(self, cidrs: list[str]) -> int:
+        """Atomically replace the threat_ips nftables set on the Flint 3 via nft -f -."""
+        await self.ensure_ips_table()
+        lines = ["flush set inet flint_sentinel threat_ips"]
+        chunk_size = 250
+        for i in range(0, len(cidrs), chunk_size):
+            chunk = ", ".join(cidrs[i : i + chunk_size])
+            lines.append(f"add element inet flint_sentinel threat_ips {{ {chunk} }}")
+        nft_batch = "\n".join(lines) + "\n"
+        await self.run("nft -f -", timeout=30, input_text=nft_batch)
+        return len(cidrs)
+
+    async def clear_threat_ips(self) -> None:
+        await self.run("nft flush set inet flint_sentinel threat_ips 2>/dev/null || true", timeout=10)
+
+    async def get_threat_ips_count(self) -> int:
+        try:
+            raw = await self.run(
+                "nft list set inet flint_sentinel threat_ips 2>/dev/null | grep -oE '[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+(/[0-9]+)?' | wc -l",
+                timeout=10,
+            )
+            return int(raw.strip() or "0")
+        except Exception:
+            return 0
+
+    # ===== FRIENDLY FIREWALL & VPN POLICY MANAGER (ATOMIC NFTABLES) =====
+
+    @staticmethod
+    def build_policy_nft_batch(
+        *,
+        default_vpn_mode: str,
+        vpn_allowed_macs: list[str],
+        vpn_blocked_macs: list[str],
+        vpn_strict_macs: list[str],
+        admin_blocked_macs: list[str],
+    ) -> str:
+        """Build an atomic nft -f - batch for per-device VPN & router-admin policies."""
+        valid = lambda macs: sorted({m.lower().strip() for m in macs if MAC_RE.match(m.lower().strip())})
+        allowed = valid(vpn_allowed_macs)
+        blocked = valid(vpn_blocked_macs)
+        strict = valid(vpn_strict_macs)
+        admin_blk = valid(admin_blocked_macs)
+
+        udp_ports = ", ".join(str(p) for p in VPN_UDP_PORTS)
+        tcp_ports = ", ".join(str(p) for p in VPN_TCP_PORTS)
+        admin_ports = ", ".join(str(p) for p in ROUTER_ADMIN_PORTS)
+
+        lines = [
+            "add table inet flint_sentinel",
+            "add set inet flint_sentinel vpn_allowed_macs { type ether_addr; }",
+            "add set inet flint_sentinel vpn_blocked_macs { type ether_addr; }",
+            "add set inet flint_sentinel vpn_strict_macs { type ether_addr; }",
+            "add set inet flint_sentinel admin_blocked_macs { type ether_addr; }",
+            "add chain inet flint_sentinel policy_forward { type filter hook forward priority -9; policy accept; }",
+            "add chain inet flint_sentinel policy_input { type filter hook input priority -9; policy accept; }",
+            "flush set inet flint_sentinel vpn_allowed_macs",
+            "flush set inet flint_sentinel vpn_blocked_macs",
+            "flush set inet flint_sentinel vpn_strict_macs",
+            "flush set inet flint_sentinel admin_blocked_macs",
+            "flush chain inet flint_sentinel policy_forward",
+            "flush chain inet flint_sentinel policy_input",
+        ]
+
+        if allowed:
+            lines.append(f"add element inet flint_sentinel vpn_allowed_macs {{ {', '.join(allowed)} }}")
+        if blocked:
+            lines.append(f"add element inet flint_sentinel vpn_blocked_macs {{ {', '.join(blocked)} }}")
+        if strict:
+            lines.append(f"add element inet flint_sentinel vpn_strict_macs {{ {', '.join(strict)} }}")
+        if admin_blk:
+            lines.append(f"add element inet flint_sentinel admin_blocked_macs {{ {', '.join(admin_blk)} }}")
+
+        # Forward chain: VPN blocking rules
+        if default_vpn_mode in ("deny", "deny_strict"):
+            # Allowlist mode: block VPNs on all LAN clients EXCEPT vpn_allowed_macs
+            if allowed:
+                lines.append("add rule inet flint_sentinel policy_forward iifname \"br-lan\" ether saddr @vpn_allowed_macs return")
+            lines.append(
+                f"add rule inet flint_sentinel policy_forward iifname \"br-lan\" udp dport {{ {udp_ports} }} limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" drop"
+            )
+            lines.append(
+                f"add rule inet flint_sentinel policy_forward iifname \"br-lan\" udp dport {{ {udp_ports} }} drop"
+            )
+            lines.append(
+                f"add rule inet flint_sentinel policy_forward iifname \"br-lan\" tcp dport {{ {tcp_ports} }} limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" drop"
+            )
+            lines.append(
+                f"add rule inet flint_sentinel policy_forward iifname \"br-lan\" tcp dport {{ {tcp_ports} }} drop"
+            )
+            lines.append(
+                "add rule inet flint_sentinel policy_forward iifname \"br-lan\" ip protocol { esp, gre } limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" drop"
+            )
+            lines.append(
+                "add rule inet flint_sentinel policy_forward iifname \"br-lan\" ip protocol { esp, gre } drop"
+            )
+            if default_vpn_mode == "deny_strict":
+                lines.append(
+                    "add rule inet flint_sentinel policy_forward iifname \"br-lan\" udp dport 443 limit rate 10/minute log prefix \"FLINT_SENTINEL_VPN_STRICT: \" drop"
+                )
+                lines.append(
+                    "add rule inet flint_sentinel policy_forward iifname \"br-lan\" udp dport 443 drop"
+                )
+            elif strict:
+                lines.append(
+                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_strict_macs udp dport 443 limit rate 10/minute log prefix \"FLINT_SENTINEL_VPN_STRICT: \" drop"
+                )
+                lines.append(
+                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_strict_macs udp dport 443 drop"
+                )
+        else:
+            # Allow-by-default mode: only block MACs in vpn_blocked_macs / vpn_strict_macs
+            if blocked:
+                lines.append(
+                    f"add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs udp dport {{ {udp_ports} }} limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" drop"
+                )
+                lines.append(
+                    f"add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs udp dport {{ {udp_ports} }} drop"
+                )
+                lines.append(
+                    f"add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs tcp dport {{ {tcp_ports} }} limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" drop"
+                )
+                lines.append(
+                    f"add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs tcp dport {{ {tcp_ports} }} drop"
+                )
+                lines.append(
+                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs ip protocol { esp, gre } limit rate 15/minute log prefix \"FLINT_SENTINEL_VPN_BLOCK: \" drop"
+                )
+                lines.append(
+                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_blocked_macs ip protocol { esp, gre } drop"
+                )
+            if strict:
+                lines.append(
+                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_strict_macs udp dport 443 limit rate 10/minute log prefix \"FLINT_SENTINEL_VPN_STRICT: \" drop"
+                )
+                lines.append(
+                    "add rule inet flint_sentinel policy_forward ether saddr @vpn_strict_macs udp dport 443 drop"
+                )
+
+        # Input chain: block selected MACs from reaching router SSH / Admin UI / AdGuard UI
+        if admin_blk:
+            lines.append(
+                f"add rule inet flint_sentinel policy_input ether saddr @admin_blocked_macs tcp dport {{ {admin_ports} }} limit rate 15/minute log prefix \"FLINT_SENTINEL_ADMIN_BLOCK: \" drop"
+            )
+            lines.append(
+                f"add rule inet flint_sentinel policy_input ether saddr @admin_blocked_macs tcp dport {{ {admin_ports} }} drop"
+            )
+
+        return "\n".join(lines) + "\n"
+
+    async def sync_firewall_policies(
+        self,
+        *,
+        default_vpn_mode: str,
+        vpn_allowed_macs: list[str],
+        vpn_blocked_macs: list[str],
+        vpn_strict_macs: list[str],
+        admin_blocked_macs: list[str],
+    ) -> dict[str, Any]:
+        batch = self.build_policy_nft_batch(
+            default_vpn_mode=default_vpn_mode,
+            vpn_allowed_macs=vpn_allowed_macs,
+            vpn_blocked_macs=vpn_blocked_macs,
+            vpn_strict_macs=vpn_strict_macs,
+            admin_blocked_macs=admin_blocked_macs,
+        )
+        await self.run("nft -f -", timeout=20, input_text=batch)
+        return {
+            "ok": True,
+            "default_vpn_mode": default_vpn_mode,
+            "vpn_allowed_count": len(vpn_allowed_macs),
+            "vpn_blocked_count": len(vpn_blocked_macs),
+            "vpn_strict_count": len(vpn_strict_macs),
+            "admin_blocked_count": len(admin_blocked_macs),
+        }
+
+    async def get_active_policy_rules_preview(self) -> str:
+        try:
+            return await self.run(
+                "nft list chain inet flint_sentinel policy_forward 2>/dev/null; "
+                "nft list chain inet flint_sentinel policy_input 2>/dev/null || true",
+                timeout=10,
+            )
+        except Exception as exc:
+            return f"# Unable to read router policy chains: {exc}"
+
+    # ===== FRIENDLY FIREWALL RULES MANAGER (OPENWRT FW4 UCI) =====
+
+    @staticmethod
+    def _validate_port_spec(port_spec: str) -> str:
+        clean = (port_spec or "").strip()
+        if not clean:
+            return ""
+        tokens = re.split(r"[\s,]+", clean)
+        validated: list[str] = []
+        for tok in tokens:
+            if not tok:
+                continue
+            if re.match(r"^\d{1,5}(-\d{1,5})?$", tok):
+                parts = [int(p) for p in tok.split("-")]
+                if all(1 <= p <= 65535 for p in parts) and (len(parts) == 1 or parts[0] <= parts[1]):
+                    validated.append(tok)
+                    continue
+            raise ValueError(f"Invalid port or range: '{tok}' (use e.g. '22', '445, 3389', or '6881-6889')")
+        return " ".join(validated)
+
+    @staticmethod
+    def _validate_ip_or_cidr(val: str) -> str:
+        clean = (val or "").strip()
+        if not clean:
+            return ""
+        if not re.match(r"^\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?$", clean):
+            raise ValueError(f"Invalid IPv4/CIDR: '{val}'")
+        return clean
+
+    @classmethod
+    def build_custom_firewall_rule_commands(
+        cls,
+        *,
+        section_id: str,
+        name: str,
+        src: str,
+        dest: str,
+        target: str,
+        proto: str = "tcp udp",
+        src_ip: str = "",
+        src_mac: str = "",
+        dest_ip: str = "",
+        dest_port: str = "",
+        log: bool = True,
+        enabled: bool = True,
+    ) -> list[str]:
+        if not re.match(r"^fs_rule_[a-z0-9]{4,16}$", section_id):
+            raise ValueError(f"Invalid section id: {section_id}")
+
+        clean_name = re.sub(r"[^A-Za-z0-9 _().:/-]", "", (name or "").strip())[:64]
+        if not clean_name:
+            raise ValueError("Rule name is required")
+
+        valid_zones = {"lan", "wan", "guest", "iot", "tailscale", "*"}
+        clean_src = src.strip().lower()
+        if clean_src not in valid_zones:
+            raise ValueError(f"Invalid source zone: {src}")
+
+        clean_dest = dest.strip().lower()
+        if clean_dest not in (valid_zones | {"router", ""}):
+            raise ValueError(f"Invalid destination zone: {dest}")
+
+        clean_target = target.strip().upper()
+        if clean_target not in ("REJECT", "DROP", "ACCEPT"):
+            raise ValueError(f"Invalid target action: {target}")
+
+        clean_proto = proto.strip().lower()
+        if clean_proto not in ("tcp udp", "tcp", "udp", "icmp", "all"):
+            raise ValueError(f"Invalid protocol: {proto}")
+
+        clean_src_ip = cls._validate_ip_or_cidr(src_ip)
+        clean_dest_ip = cls._validate_ip_or_cidr(dest_ip)
+        clean_ports = cls._validate_port_spec(dest_port) if clean_proto in ("tcp udp", "tcp", "udp") else ""
+
+        clean_mac = (src_mac or "").strip().lower()
+        if clean_mac and not MAC_RE.match(clean_mac):
+            raise ValueError(f"Invalid source MAC: {src_mac}")
+
+        cmds = [
+            f"uci -q delete firewall.{section_id} || true",
+            f"uci set firewall.{section_id}='rule'",
+            f"uci set firewall.{section_id}.name='FS: {clean_name}'",
+            f"uci set firewall.{section_id}.family='ipv4'",
+            f"uci set firewall.{section_id}.src='{clean_src}'",
+            f"uci set firewall.{section_id}.proto='{clean_proto}'",
+            f"uci set firewall.{section_id}.target='{clean_target}'",
+            f"uci set firewall.{section_id}.enabled='{'1' if enabled else '0'}'",
+        ]
+        if clean_dest and clean_dest != "router":
+            cmds.append(f"uci set firewall.{section_id}.dest='{clean_dest}'")
+        if clean_src_ip:
+            cmds.append(f"uci set firewall.{section_id}.src_ip='{clean_src_ip}'")
+        if clean_mac:
+            cmds.append(f"uci set firewall.{section_id}.src_mac='{clean_mac}'")
+        if clean_dest_ip:
+            cmds.append(f"uci set firewall.{section_id}.dest_ip='{clean_dest_ip}'")
+        if clean_ports:
+            cmds.append(f"uci set firewall.{section_id}.dest_port='{clean_ports}'")
+        if log:
+            cmds.append(f"uci set firewall.{section_id}.log='1'")
+            cmds.append(f"uci set firewall.{section_id}.log_limit='15/minute'")
+        return cmds
+
+    async def get_firewall_overview(self) -> dict[str, Any]:
+        """Read OpenWrt fw4 zones, Flint-Sentinel custom rules (fs_rule_*), and system rules."""
+        try:
+            raw = await self.run("uci show firewall 2>/dev/null || true", timeout=12)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "zones": [], "custom_rules": [], "system_rules": []}
+
+        sections: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line.startswith("firewall.") or "=" not in line:
+                continue
+            lhs, rhs = line.split("=", 1)
+            val = rhs.strip().strip("'")
+            parts = lhs.split(".")
+            if len(parts) == 2:
+                sec = parts[1]
+                if sec not in sections:
+                    sections[sec] = {"_id": sec, "_type": val}
+                    order.append(sec)
+            elif len(parts) == 3:
+                sec, opt = parts[1], parts[2]
+                if sec not in sections:
+                    sections[sec] = {"_id": sec, "_type": ""}
+                    order.append(sec)
+                sections[sec][opt] = val
+
+        zones: list[dict[str, Any]] = []
+        custom_rules: list[dict[str, Any]] = []
+        system_rules: list[dict[str, Any]] = []
+
+        for sec in order:
+            s = sections[sec]
+            stype = s.get("_type", "")
+            if stype == "zone":
+                zones.append(
+                    {
+                        "id": sec,
+                        "name": s.get("name", sec),
+                        "network": s.get("network", ""),
+                        "input": s.get("input", "REJECT"),
+                        "output": s.get("output", "ACCEPT"),
+                        "forward": s.get("forward", "REJECT"),
+                        "log": s.get("log", "0") == "1",
+                    }
+                )
+            elif stype in ("rule", "redirect"):
+                rule_obj = {
+                    "id": sec,
+                    "type": stype,
+                    "name": s.get("name", sec),
+                    "src": s.get("src", "*"),
+                    "dest": s.get("dest", "router" if stype == "rule" else ""),
+                    "src_ip": s.get("src_ip", ""),
+                    "src_mac": s.get("src_mac", ""),
+                    "dest_ip": s.get("dest_ip", ""),
+                    "dest_port": s.get("dest_port", s.get("src_dport", "")),
+                    "proto": s.get("proto", "all"),
+                    "target": s.get("target", ""),
+                    "log": s.get("log", "0") == "1",
+                    "enabled": s.get("enabled", "1") != "0",
+                }
+                if sec.startswith("fs_rule_"):
+                    custom_rules.append(rule_obj)
+                else:
+                    system_rules.append(rule_obj)
+
+        return {
+            "ok": True,
+            "zones": zones,
+            "custom_rules": custom_rules,
+            "system_rules": system_rules,
+        }
+
+    async def create_custom_firewall_rule(self, **kwargs: Any) -> dict[str, Any]:
+        cmds = self.build_custom_firewall_rule_commands(**kwargs)
+        script = (
+            "set -e; "
+            + "; ".join(cmds)
+            + "; if fw4 check >/dev/null 2>&1; then "
+            + "uci commit firewall; /etc/init.d/firewall reload; "
+            + "else uci revert firewall; echo 'fw4 validation failed, reverted rule' >&2; exit 1; fi"
+        )
+        await self.run(script, timeout=20)
+        return await self.get_firewall_overview()
+
+    async def toggle_custom_firewall_rule(self, section_id: str, enabled: bool) -> dict[str, Any]:
+        if not re.match(r"^fs_rule_[a-z0-9]{4,16}$", section_id):
+            raise ValueError("Only Flint-Sentinel custom rules (fs_rule_*) can be toggled here")
+        val = "1" if enabled else "0"
+        script = (
+            f"set -e; uci set firewall.{section_id}.enabled='{val}'; "
+            "if fw4 check >/dev/null 2>&1; then uci commit firewall; /etc/init.d/firewall reload; "
+            "else uci revert firewall; echo 'fw4 check failed' >&2; exit 1; fi"
+        )
+        await self.run(script, timeout=20)
+        return await self.get_firewall_overview()
+
+    async def delete_custom_firewall_rule(self, section_id: str) -> dict[str, Any]:
+        if not re.match(r"^fs_rule_[a-z0-9]{4,16}$", section_id):
+            raise ValueError("Only Flint-Sentinel custom rules (fs_rule_*) can be deleted here")
+        script = (
+            f"set -e; uci -q delete firewall.{section_id} || true; "
+            "if fw4 check >/dev/null 2>&1; then uci commit firewall; /etc/init.d/firewall reload; "
+            "else uci revert firewall; echo 'fw4 check failed' >&2; exit 1; fi"
+        )
+        await self.run(script, timeout=20)
+        return await self.get_firewall_overview()
+
+    async def quarantine_mac(self, mac: str) -> None:
+        mac = mac.lower().strip()
+        if not MAC_RE.match(mac):
+            raise ValueError(f"Invalid MAC address: {mac}")
+        await self.ensure_ips_table()
+        await self.run(f"nft add element inet flint_sentinel quarantined_macs '{{ {mac} }}'")
+
+    async def unquarantine_mac(self, mac: str) -> None:
+        mac = mac.lower().strip()
+        if not MAC_RE.match(mac):
+            raise ValueError(f"Invalid MAC address: {mac}")
+        await self.run(
+            f"nft delete element inet flint_sentinel quarantined_macs '{{ {mac} }}' 2>/dev/null || true"
+        )
+
+    async def block_ip(self, ip: str) -> None:
+        if not re.match(r"^\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?$", ip.strip()):
+            raise ValueError(f"Invalid IPv4 address: {ip}")
+        await self.ensure_ips_table()
+        await self.run(f"nft add element inet flint_sentinel blocked_ips '{{ {ip.strip()} }}'")
+
+    async def unblock_ip(self, ip: str) -> None:
+        if not re.match(r"^\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?$", ip.strip()):
+            raise ValueError(f"Invalid IPv4 address: {ip}")
+        await self.run(
+            f"nft delete element inet flint_sentinel blocked_ips '{{ {ip.strip()} }}' 2>/dev/null || true"
+        )
+
+    # ===== ANTI-BYPASS DNS RULES (NATIVE OPENWRT FW4 UCI) =====
+
+    @staticmethod
+    def build_anti_bypass_commands(
+        *,
+        router_ip: str,
+        target_dns_port: int = 3053,
+        force_dns: bool | None = None,
+        block_dot: bool | None = None,
+        block_doh_ips: bool | None = None,
+        block_dns_v6: bool | None = None,
+    ) -> list[str]:
+        cmds: list[str] = []
+
+        if force_dns is True:
+            cmds.extend(
+                [
+                    "uci -q delete firewall.fs_force_dns || true",
+                    "uci set firewall.fs_force_dns='redirect'",
+                    "uci set firewall.fs_force_dns.name='Flint-Sentinel-Force-DNS'",
+                    "uci set firewall.fs_force_dns.family='ipv4'",
+                    "uci set firewall.fs_force_dns.proto='tcp udp'",
+                    "uci set firewall.fs_force_dns.src='lan'",
+                    f"uci set firewall.fs_force_dns.src_dip='!{router_ip}'",
+                    "uci set firewall.fs_force_dns.src_dport='53'",
+                    f"uci set firewall.fs_force_dns.dest_port='{target_dns_port}'",
+                    "uci set firewall.fs_force_dns.target='DNAT'",
+                    "uci set firewall.fs_force_dns.enabled='1'",
+                ]
+            )
+        elif force_dns is False:
+            cmds.append("uci -q delete firewall.fs_force_dns || true")
+
+        if block_dot is True:
+            cmds.extend(
+                [
+                    "uci -q delete firewall.fs_block_dot || true",
+                    "uci set firewall.fs_block_dot='rule'",
+                    "uci set firewall.fs_block_dot.name='Flint-Sentinel-Block-DoT'",
+                    "uci set firewall.fs_block_dot.src='lan'",
+                    "uci set firewall.fs_block_dot.dest='wan'",
+                    "uci set firewall.fs_block_dot.proto='tcp udp'",
+                    "uci set firewall.fs_block_dot.dest_port='853'",
+                    "uci set firewall.fs_block_dot.target='REJECT'",
+                    "uci set firewall.fs_block_dot.log='1'",
+                    "uci set firewall.fs_block_dot.log_limit='15/minute'",
+                    "uci set firewall.fs_block_dot.enabled='1'",
+                ]
+            )
+        elif block_dot is False:
+            cmds.append("uci -q delete firewall.fs_block_dot || true")
+
+        if block_doh_ips is True:
+            cmds.extend(
+                [
+                    "uci -q delete firewall.fs_block_doh_ips || true",
+                    "uci set firewall.fs_block_doh_ips='rule'",
+                    "uci set firewall.fs_block_doh_ips.name='Flint-Sentinel-Block-DoH-IPs'",
+                    "uci set firewall.fs_block_doh_ips.family='ipv4'",
+                    "uci set firewall.fs_block_doh_ips.src='lan'",
+                    "uci set firewall.fs_block_doh_ips.dest='wan'",
+                    "uci set firewall.fs_block_doh_ips.proto='tcp udp'",
+                    "uci set firewall.fs_block_doh_ips.dest_port='443'",
+                    "uci set firewall.fs_block_doh_ips.target='REJECT'",
+                    "uci set firewall.fs_block_doh_ips.log='1'",
+                    "uci set firewall.fs_block_doh_ips.log_limit='15/minute'",
+                    "uci set firewall.fs_block_doh_ips.enabled='1'",
+                ]
+            )
+            for ip in PUBLIC_DOH_IPS:
+                cmds.append(f"uci add_list firewall.fs_block_doh_ips.dest_ip='{ip}'")
+        elif block_doh_ips is False:
+            cmds.append("uci -q delete firewall.fs_block_doh_ips || true")
+
+        if block_dns_v6 is True:
+            cmds.extend(
+                [
+                    "uci -q delete firewall.fs_block_dns_v6 || true",
+                    "uci set firewall.fs_block_dns_v6='rule'",
+                    "uci set firewall.fs_block_dns_v6.name='Flint-Sentinel-Block-DNSv6'",
+                    "uci set firewall.fs_block_dns_v6.family='ipv6'",
+                    "uci set firewall.fs_block_dns_v6.src='lan'",
+                    "uci set firewall.fs_block_dns_v6.dest='wan'",
+                    "uci set firewall.fs_block_dns_v6.proto='tcp udp'",
+                    "uci set firewall.fs_block_dns_v6.dest_port='53 853'",
+                    "uci set firewall.fs_block_dns_v6.target='REJECT'",
+                    "uci set firewall.fs_block_dns_v6.log='1'",
+                    "uci set firewall.fs_block_dns_v6.log_limit='15/minute'",
+                    "uci set firewall.fs_block_dns_v6.enabled='1'",
+                ]
+            )
+        elif block_dns_v6 is False:
+            cmds.append("uci -q delete firewall.fs_block_dns_v6 || true")
+
+        return cmds
+
+    async def get_anti_bypass_status(self) -> dict[str, Any]:
+        cmd = (
+            "for s in fs_force_dns fs_block_dot fs_block_doh_ips fs_block_dns_v6; do "
+            "  val=$(uci -q get firewall.${s} 2>/dev/null || echo ''); "
+            "  en=$(uci -q get firewall.${s}.enabled 2>/dev/null || echo '1'); "
+            "  echo \"${s}=${val}:${en}\"; "
+            "done; "
+            "netstat -tulpn 2>/dev/null | grep -q ':3053 ' && echo 'AGH_PORT=3053' || echo 'AGH_PORT=53'"
+        )
+        try:
+            raw = await self.run(cmd, timeout=10)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "rules": []}
+
+        states: dict[str, bool] = {}
+        target_port = 53
+        for line in raw.splitlines():
+            if line.startswith("AGH_PORT="):
+                target_port = int(line.split("=", 1)[1].strip() or "53")
+            elif "=" in line:
+                sec, rest = line.split("=", 1)
+                sec_type, _, enabled = rest.partition(":")
+                states[sec.strip()] = bool(sec_type.strip()) and enabled.strip() != "0"
+
+        rules = [
+            {
+                **meta,
+                "active": states.get(meta["uci_section"], False),
+            }
+            for meta in ANTI_BYPASS_RULES_META
+        ]
+        return {
+            "ok": True,
+            "target_dns_port": target_port,
+            "doh_ip_count": len(PUBLIC_DOH_IPS),
+            "rules": rules,
+        }
+
+    async def update_anti_bypass_rules(
+        self,
+        *,
+        force_dns: bool | None = None,
+        block_dot: bool | None = None,
+        block_doh_ips: bool | None = None,
+        block_dns_v6: bool | None = None,
+    ) -> dict[str, Any]:
+        status = await self.get_anti_bypass_status()
+        target_port = status.get("target_dns_port", 3053) if status.get("ok") else 3053
+        cmds = self.build_anti_bypass_commands(
+            router_ip=settings.router_host,
+            target_dns_port=target_port,
+            force_dns=force_dns,
+            block_dot=block_dot,
+            block_doh_ips=block_doh_ips,
+            block_dns_v6=block_dns_v6,
+        )
+        if not cmds:
+            return status
+
+        # Validate fw4 config before committing/reloading; revert on error!
+        script = (
+            "set -e; "
+            + "; ".join(cmds)
+            + "; if fw4 check >/dev/null 2>&1; then "
+            + "uci commit firewall; /etc/init.d/firewall reload; "
+            + "else uci revert firewall; echo 'fw4 validation failed, reverted changes' >&2; exit 1; fi"
+        )
+        await self.run(script, timeout=20)
+        return await self.get_anti_bypass_status()

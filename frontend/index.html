@@ -1,0 +1,700 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint Sentinel — Home Network Security</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-badge">FS</div>
+        <div>
+          <h1>Flint Sentinel</h1>
+          <p>GL-BE9300 Guard</p>
+        </div>
+      </div>
+      <nav class="nav">
+        <button class="nav-btn active" data-tab="overview">Overview & Alerts</button>
+        <button class="nav-btn" data-tab="devices">Devices & IPS</button>
+        <button class="nav-btn" data-tab="vpn">VPN Policy</button>
+        <button class="nav-btn" data-tab="firewall">Firewall Policy</button>
+        <button class="nav-btn" data-tab="dns">DNS & URL Filter</button>
+        <button class="nav-btn" data-tab="threatintel">Threat Intel & IPS</button>
+        <button class="nav-btn" data-tab="connections">Live Connections</button>
+        <button class="nav-btn" data-tab="syslog">Router Syslog</button>
+      </nav>
+      <div class="collector-box">
+        <h3>Telemetry Status</h3>
+        <div class="status-row"><span>Router SSH</span><span id="st-router" class="pill muted">...</span></div>
+        <div class="status-row"><span>AdGuard Home</span><span id="st-adguard" class="pill muted">...</span></div>
+        <div class="status-row"><span>Syslog UDP</span><span id="st-syslog" class="pill muted">...</span></div>
+        <button id="btn-refresh" class="btn-secondary full">Poll Now</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h2 id="page-title">Security Overview</h2>
+          <p id="page-subtitle" class="muted-text">Real-time visibility into internal and external Flint 3 traffic.</p>
+        </div>
+        <div id="toast" class="toast hidden"></div>
+      </header>
+
+      <!-- OVERVIEW TAB -->
+      <section id="tab-overview" class="tab-panel active">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label">Active Alerts</span>
+            <strong id="kpi-alerts" class="kpi-val">0</strong>
+            <span id="kpi-critical" class="kpi-sub">0 high/critical</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Network Devices</span>
+            <strong id="kpi-devices" class="kpi-val">0</strong>
+            <span id="kpi-unknown" class="kpi-sub">0 unknown · 0 quarantined</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">DNS Queries Logged</span>
+            <strong id="kpi-dns" class="kpi-val">0</strong>
+            <span id="kpi-dns-blocked" class="kpi-sub">0 blocked</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Syslog Events</span>
+            <strong id="kpi-syslog" class="kpi-val">0</strong>
+            <span id="kpi-syslog-port" class="kpi-sub">UDP 5514</span>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <h3>Unacknowledged Alerts</h3>
+              <span class="muted-text small">Auto-refreshes every 10s</span>
+            </div>
+            <div id="alerts-list" class="stack"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h3>Top Blocked Domains</h3>
+            </div>
+            <div id="top-blocked" class="stack"></div>
+            <div class="card-header" style="margin-top: 1.25rem;">
+              <h3>Top DNS Clients</h3>
+            </div>
+            <div id="top-clients" class="stack"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- DEVICES TAB -->
+      <section id="tab-devices" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>Connected & Seen Devices</h3>
+              <span class="muted-text small">Click any device to edit its friendly name, assign a group (e.g. Watchlist), or inspect its live timeline.</span>
+            </div>
+            <div class="filters">
+              <label class="checkbox-label"><input id="dev-active-only" type="checkbox" checked /> Active only</label>
+              <select id="dev-group-filter">
+                <option value="">All devices</option>
+                <option value="watchlist">Watchlist</option>
+                <option value="trusted">Trusted</option>
+                <option value="iot">IoT</option>
+                <option value="guest">Guest</option>
+                <option value="general">General</option>
+                <option value="unknown">Unknown</option>
+                <option value="quarantined">Quarantined</option>
+              </select>
+              <input id="dev-search" type="text" placeholder="Search name, vendor, IP, MAC..." />
+              <button id="dev-filter-btn" class="btn-secondary">Filter</button>
+              <button id="dev-prune-btn" class="btn-secondary" title="Remove offline, unnamed ghost MACs from stale ARP cache">Clean Stale MACs</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Status</th>
+                  <th>Device Name</th>
+                  <th>Group</th>
+                  <th>IP Address</th>
+                  <th>MAC Address</th>
+                  <th>Last Seen</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="devices-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- VPN POLICY TAB -->
+      <section id="tab-vpn" class="tab-panel">
+        <div class="card" style="margin-bottom: 1rem;">
+          <div class="card-header">
+            <div>
+              <h3>Default Network VPN Policy</h3>
+              <span class="muted-text small">Choose whether unknown/default devices can use VPNs. <strong>Allowlist Mode</strong> defeats MAC address randomization by blocking VPNs everywhere except devices you explicitly allow.</span>
+            </div>
+            <button id="fw-sync-btn" class="btn-ok">Sync VPN Policies to Flint 3</button>
+          </div>
+          <div class="mode-grid">
+            <button type="button" class="mode-card" data-fw-mode="allow" onclick="setGlobalVpnMode('allow')">
+              <strong>Allow VPNs by Default</strong>
+              <span>VPNs work everywhere unless you explicitly set a device to Block below.</span>
+            </button>
+            <button type="button" class="mode-card" data-fw-mode="deny" onclick="setGlobalVpnMode('deny')">
+              <strong>Deny VPNs by Default (Allowlist)</strong>
+              <span>Blocks WireGuard, OpenVPN, IPSec, L2TP, WARP &amp; Tailscale for all LAN devices except ones set to Allow VPN.</span>
+            </button>
+            <button type="button" class="mode-card" data-fw-mode="deny_strict" onclick="setGlobalVpnMode('deny_strict')">
+              <strong>Strict Deny by Default (+ UDP/443)</strong>
+              <span>Same as Allowlist Mode, plus blocks UDP 443 stealth/QUIC VPNs for non-allowed devices (HTTPS TCP/443 still works).</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom: 1rem;">
+          <div class="card-header">
+            <div>
+              <h3>Per-Device VPN Access</h3>
+              <span class="muted-text small">Setting a device to <strong>Block VPNs</strong> pushes router <code>nftables</code> port drops AND blocks commercial VPN login/API domains in AdGuard Home for that device.</span>
+            </div>
+            <div class="filters">
+              <label class="checkbox-label"><input id="fw-active-only" type="checkbox" checked /> Active only</label>
+              <input id="fw-search" type="text" placeholder="Filter devices..." />
+              <label class="checkbox-label"><input id="fw-sync-domains" type="checkbox" checked /> Also sync VPN domains (AdGuard)</label>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Device</th>
+                  <th>Group</th>
+                  <th>Effective VPN</th>
+                  <th>VPN Policy</th>
+                </tr>
+              </thead>
+              <tbody id="fw-devices-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <details>
+            <summary style="cursor:pointer; font-weight:600; color:var(--muted);">View Active Flint 3 VPN nftables Chains</summary>
+            <pre id="fw-nft-preview" class="code-preview">Loading...</pre>
+          </details>
+        </div>
+      </section>
+
+      <!-- FIREWALL POLICY TAB -->
+      <section id="tab-firewall" class="tab-panel">
+        <div class="card" style="margin-bottom: 1rem;">
+          <div class="card-header">
+            <div>
+              <h3>Create Custom Firewall Rule (OpenWrt fw4)</h3>
+              <span class="muted-text small">Validated with <code>fw4 check</code> before applying and persisted across router reboots. Stock GL.iNet rules are never modified.</span>
+            </div>
+          </div>
+
+          <div id="fwr-templates" class="tag-list" style="margin-bottom: 0.85rem;"></div>
+
+          <form id="fwr-create-form" class="profile-form">
+            <div class="form-grid">
+              <label>
+                <span>Rule Name</span>
+                <input id="fwr-name" type="text" placeholder="e.g. Block Son PC Outbound SSH" required />
+              </label>
+              <label>
+                <span>Action</span>
+                <select id="fwr-target">
+                  <option value="REJECT">Block / Reject (Recommended)</option>
+                  <option value="DROP">Silent Drop</option>
+                  <option value="ACCEPT">Allow (Accept)</option>
+                </select>
+              </label>
+              <label>
+                <span>Source Device (Optional — overrides whole zone)</span>
+                <select id="fwr-src-device">
+                  <option value="">Entire source zone (all devices)</option>
+                </select>
+              </label>
+              <label>
+                <span>Source Zone</span>
+                <select id="fwr-src">
+                  <option value="lan">LAN (lan)</option>
+                  <option value="guest">Guest (guest)</option>
+                  <option value="iot">IoT (iot)</option>
+                  <option value="wan">Internet (wan)</option>
+                </select>
+              </label>
+              <label>
+                <span>Destination Zone</span>
+                <select id="fwr-dest">
+                  <option value="wan">Internet (wan)</option>
+                  <option value="router">Flint 3 Router Itself (input)</option>
+                  <option value="lan">LAN (lan)</option>
+                  <option value="guest">Guest (guest)</option>
+                  <option value="iot">IoT (iot)</option>
+                </select>
+              </label>
+              <label>
+                <span>Protocol</span>
+                <select id="fwr-proto">
+                  <option value="tcp udp">TCP &amp; UDP</option>
+                  <option value="tcp">TCP only</option>
+                  <option value="udp">UDP only</option>
+                  <option value="icmp">ICMP (Ping)</option>
+                  <option value="all">All Protocols</option>
+                </select>
+              </label>
+              <label>
+                <span>Destination Port(s) (Optional)</span>
+                <input id="fwr-ports" type="text" placeholder="e.g. 22 or 445, 3389 or 6881-6889" />
+              </label>
+              <label>
+                <span>Destination IP / CIDR (Optional)</span>
+                <input id="fwr-dest-ip" type="text" placeholder="e.g. 1.2.3.4 or 192.168.8.0/24" />
+              </label>
+            </div>
+            <div class="profile-actions">
+              <label class="checkbox-label"><input id="fwr-log" type="checkbox" checked /> Log matched packets to Syslog</label>
+              <button type="submit" class="btn-ok">Add Firewall Rule to Flint 3</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card" style="margin-bottom: 1rem;">
+          <div class="card-header">
+            <div>
+              <h3>Flint Sentinel Managed Firewall Rules</h3>
+              <span class="muted-text small">Custom <code>fs_rule_*</code> rules enforced on your Flint 3. Toggle or delete anytime.</span>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Status</th>
+                  <th>Rule Name</th>
+                  <th>Source</th>
+                  <th>Destination</th>
+                  <th>Proto / Ports</th>
+                  <th>Action</th>
+                  <th>Manage</th>
+                </tr>
+              </thead>
+              <tbody id="fwr-custom-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="two-col" style="margin-bottom: 1rem;">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>Router Admin Access Lockout</h3>
+                <span class="muted-text small">Blocks selected devices from Flint 3 SSH (22), Admin UI (80/443/8080/8443), and AdGuard UI (3000).</span>
+              </div>
+              <label class="checkbox-label"><input id="fwadmin-active-only" type="checkbox" checked /> Active only</label>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Device</th>
+                    <th>Group</th>
+                    <th>Router Admin Access</th>
+                  </tr>
+                </thead>
+                <tbody id="fwadmin-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Flint 3 Firewall Zones</h3>
+              <span class="muted-text small">Live OpenWrt <code>fw4</code> zone policies</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Zone</th>
+                    <th>Input</th>
+                    <th>Output</th>
+                    <th>Forward</th>
+                    <th>Log</th>
+                  </tr>
+                </thead>
+                <tbody id="fwr-zones-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <details>
+            <summary style="cursor:pointer; font-weight:600; color:var(--muted);">View Stock / System Flint 3 Firewall Rules (Read-Only)</summary>
+            <div class="table-wrap" style="margin-top:0.75rem;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Type</th>
+                    <th>Source → Dest</th>
+                    <th>Proto / Ports</th>
+                    <th>Target</th>
+                  </tr>
+                </thead>
+                <tbody id="fwr-system-tbody"></tbody>
+              </table>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- DNS TAB -->
+      <section id="tab-dns" class="tab-panel">
+        <div class="card" style="margin-bottom: 1rem;">
+          <div class="card-header">
+            <div>
+              <h3>Anti-Bypass DNS Defense (Flint 3 Firewall)</h3>
+              <span class="muted-text small">Native OpenWrt <code>fw4</code> rules (validated with <code>fw4 check</code>, persistent across reboots) that prevent LAN devices from bypassing AdGuard Home.</span>
+            </div>
+            <div style="display:flex; gap:0.5rem;">
+              <button class="btn-ok" onclick="setAllAntiBypass(true)">Enable All</button>
+              <button class="btn-secondary" onclick="setAllAntiBypass(false)">Disable All</button>
+            </div>
+          </div>
+          <div id="anti-bypass-list" class="stack">
+            <p class="muted-text small">Loading Flint 3 firewall rule status...</p>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <h3>Block a Domain (AdGuard Home)</h3>
+            </div>
+            <form id="block-domain-form" class="inline-form">
+              <input id="block-domain-input" type="text" placeholder="e.g. tiktok.com or badsite.xyz" required />
+              <button type="submit" class="btn-danger">Block Domain</button>
+            </form>
+            <h4 style="margin-top: 1rem;">Custom Block Rules</h4>
+            <div id="dns-rules-list" class="tag-list"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h3>Quick IP Block (Router nftables IPS)</h3>
+            </div>
+            <form id="block-ip-form" class="inline-form">
+              <input id="block-ip-input" type="text" placeholder="e.g. 185.220.101.1 or 192.168.8.99" required />
+              <button type="submit" class="btn-danger">Block IP</button>
+            </form>
+            <p class="muted-text small" style="margin-top: 0.75rem;">
+              Blocks inbound and outbound packets matching the IPv4 address or CIDR in the isolated <code>inet flint_sentinel</code> table.
+            </p>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top: 1rem;">
+          <div class="card-header">
+            <h3>DNS Query Log</h3>
+            <div class="filters">
+              <input id="dns-search" type="text" placeholder="Filter domain..." />
+              <label class="checkbox-label"><input id="dns-blocked-only" type="checkbox" /> Blocked only</label>
+              <button id="dns-filter-btn" class="btn-secondary">Filter</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Client IP</th>
+                  <th>Domain</th>
+                  <th>Type</th>
+                  <th>Status</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="dns-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- THREAT INTEL TAB -->
+      <section id="tab-threatintel" class="tab-panel">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label">Loaded Threat IPs / CIDRs</span>
+            <strong id="ti-kpi-ips" class="kpi-val">0</strong>
+            <span class="kpi-sub">Active in IDS matcher</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Loaded Malware Domains</span>
+            <strong id="ti-kpi-domains" class="kpi-val">0</strong>
+            <span class="kpi-sub">Matched on DNS queries</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Flint 3 IPS Set</span>
+            <strong id="ti-kpi-router" class="kpi-val">0</strong>
+            <span class="kpi-sub">CIDRs enforced in nftables</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Enabled Feeds</span>
+            <strong id="ti-kpi-feeds" class="kpi-val">0</strong>
+            <span class="kpi-sub">Auto-refreshes every 6h</span>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom: 1rem;">
+          <div class="card-header">
+            <div>
+              <h3>Threat Intelligence Feeds & Router IPS</h3>
+              <span class="muted-text small">Private/LAN/CGNAT ranges are strictly stripped before loading. Sync pushes checked IP feeds atomically into <code>inet flint_sentinel threat_ips</code>.</span>
+            </div>
+            <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+              <button id="ti-refresh-btn" class="btn-secondary">Update Feeds Now</button>
+              <button id="ti-sync-btn" class="btn-danger">Sync to Flint 3 IPS</button>
+              <button id="ti-clear-btn" class="btn-secondary">Clear Router Set</button>
+            </div>
+          </div>
+
+          <form id="ti-lookup-form" class="inline-form" style="margin-bottom: 1rem;">
+            <input id="ti-lookup-input" type="text" placeholder="Test an IP or domain against loaded feeds (e.g. 185.220.101.1 or evil.com)..." required />
+            <button type="submit" class="btn-secondary">Check Indicator</button>
+            <span id="ti-lookup-result" class="muted-text small"></span>
+          </form>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Feed</th>
+                  <th>Type</th>
+                  <th>Entries</th>
+                  <th>Last Updated</th>
+                  <th>IDS Monitor</th>
+                  <th>Flint 3 IPS Block</th>
+                </tr>
+              </thead>
+              <tbody id="ti-feeds-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- CONNECTIONS TAB -->
+      <section id="tab-connections" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h3>Live Conntrack Connections</h3>
+            <div class="filters">
+              <input id="conn-search" type="text" placeholder="Search IP, port, proto..." />
+              <button id="conn-filter-btn" class="btn-secondary">Filter</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Proto</th>
+                  <th>Source IP</th>
+                  <th>Destination IP</th>
+                  <th>Dest Port</th>
+                  <th>State</th>
+                </tr>
+              </thead>
+              <tbody id="conn-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- SYSLOG TAB -->
+      <section id="tab-syslog" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h3>Router Syslog Stream</h3>
+            <div class="filters">
+              <select id="syslog-type">
+                <option value="">All types</option>
+                <option value="firewall">Firewall</option>
+                <option value="ssh">SSH / Dropbear</option>
+                <option value="dhcp">DHCP</option>
+                <option value="wifi">Wi-Fi (hostapd)</option>
+                <option value="admin_web">Admin Web</option>
+              </select>
+              <input id="syslog-search" type="text" placeholder="Search logs..." />
+              <button id="syslog-filter-btn" class="btn-secondary">Filter</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Type</th>
+                  <th>Process</th>
+                  <th>Source</th>
+                  <th>Message</th>
+                </tr>
+              </thead>
+              <tbody id="syslog-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- DEVICE INSPECTOR DRAWER -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden" onclick="closeDeviceDrawer()"></div>
+  <aside id="device-drawer" class="drawer hidden" aria-hidden="true">
+    <div class="drawer-header">
+      <div>
+        <h3 id="drawer-title">Device Inspector</h3>
+        <p id="drawer-subtitle" class="muted-text small"></p>
+      </div>
+      <button class="btn-secondary" onclick="closeDeviceDrawer()">Close</button>
+    </div>
+
+    <div class="drawer-body">
+      <form id="device-profile-form" class="profile-form">
+        <div class="form-grid">
+          <label>
+            <span>Friendly Name</span>
+            <input id="prof-name" type="text" placeholder="e.g. Alex's PC, Living Room TV" />
+          </label>
+          <label>
+            <span>Group Tag</span>
+            <select id="prof-group">
+              <option value="general">General</option>
+              <option value="trusted">Trusted Family</option>
+              <option value="watchlist">Watchlist (Heightened IDS)</option>
+              <option value="iot">IoT / Smart Home</option>
+              <option value="guest">Guest</option>
+            </select>
+          </label>
+        </div>
+        <label>
+          <span>Notes</span>
+          <input id="prof-notes" type="text" placeholder="Optional notes (owner, room, device model...)" />
+        </label>
+        <div class="profile-actions">
+          <label class="checkbox-label"><input id="prof-known" type="checkbox" /> Trusted / Known Device</label>
+          <div style="display:flex; gap:0.5rem;">
+            <button type="submit" class="btn-ok">Save Profile</button>
+            <button type="button" id="prof-quarantine-btn" class="btn-danger">Quarantine</button>
+          </div>
+        </div>
+      </form>
+
+      <div class="mini-kpi-grid">
+        <div class="mini-kpi"><span class="kpi-label">DNS Queries</span><strong id="dkpi-dns">0</strong></div>
+        <div class="mini-kpi"><span class="kpi-label">Blocked DNS</span><strong id="dkpi-blocked">0</strong></div>
+        <div class="mini-kpi"><span class="kpi-label">Live Conns</span><strong id="dkpi-conns">0</strong></div>
+        <div class="mini-kpi"><span class="kpi-label">Open Alerts</span><strong id="dkpi-alerts">0</strong></div>
+      </div>
+
+      <div class="subtabs">
+        <button class="subtab-btn active" data-dtab="dns">DNS Activity</button>
+        <button class="subtab-btn" data-dtab="filtering">Filtering</button>
+        <button class="subtab-btn" data-dtab="conns">Live Connections</button>
+        <button class="subtab-btn" data-dtab="alerts">Alerts</button>
+        <button class="subtab-btn" data-dtab="syslog">Syslog</button>
+      </div>
+
+      <div id="dtab-dns" class="dtab-panel active">
+        <h4 class="section-label">Top Domains</h4>
+        <div id="drawer-top-domains" class="tag-list" style="margin-bottom:0.85rem;"></div>
+        <h4 class="section-label">Recent Queries</h4>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Time</th><th>Domain</th><th>Status</th><th>Block</th></tr></thead>
+            <tbody id="drawer-dns-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="dtab-filtering" class="dtab-panel">
+        <div id="filtering-error" class="muted-text small hidden" style="margin-bottom:0.75rem;"></div>
+
+        <div class="filter-section">
+          <h4 class="section-label">One-Click Per-Device Security Packs</h4>
+          <p class="muted-text small" style="margin-bottom:0.6rem;">Applied strictly to this device using AdGuard <code>$client</code> rules—other family devices are unaffected.</p>
+          <div id="drawer-presets" class="stack"></div>
+        </div>
+
+        <form id="device-filtering-form" class="filter-section">
+          <div class="card-header" style="margin-bottom:0.5rem;">
+            <h4 class="section-label" style="margin:0;">AdGuard Client Policy</h4>
+            <button type="submit" class="btn-ok">Save Policy</button>
+          </div>
+          <div class="toggle-grid">
+            <label class="checkbox-label"><input id="flt-use-global" type="checkbox" /> Inherit global settings</label>
+            <label class="checkbox-label"><input id="flt-filtering" type="checkbox" checked /> DNS Filtering enabled</label>
+            <label class="checkbox-label"><input id="flt-safebrowsing" type="checkbox" /> Safe Browsing (Malware/Phishing)</label>
+            <label class="checkbox-label"><input id="flt-parental" type="checkbox" /> Parental Control (Adult filter)</label>
+            <label class="checkbox-label"><input id="flt-safesearch" type="checkbox" /> Enforce Safe Search</label>
+            <label class="checkbox-label"><input id="flt-global-services" type="checkbox" /> Inherit global blocked services</label>
+          </div>
+
+          <div style="margin-top:0.85rem;">
+            <div class="card-header" style="margin-bottom:0.45rem;">
+              <h4 class="section-label" style="margin:0;">Blocked Services (This Device Only)</h4>
+              <input id="flt-service-search" type="text" placeholder="Filter services (e.g. tiktok, discord)..." style="max-width:230px;" />
+            </div>
+            <div id="drawer-services-grid" class="services-grid"></div>
+          </div>
+        </form>
+
+        <div class="filter-section">
+          <h4 class="section-label">Per-Device Blocked Domains</h4>
+          <form id="device-domain-block-form" class="inline-form" style="margin-bottom:0.65rem;">
+            <input id="device-domain-input" type="text" placeholder="e.g. omegle.com or proxy.site" required />
+            <button type="submit" class="btn-danger">Block for This Device</button>
+          </form>
+          <div id="drawer-device-domains" class="tag-list"></div>
+        </div>
+      </div>
+
+      <div id="dtab-conns" class="dtab-panel">
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Proto</th><th>Source</th><th>Destination</th><th>Port</th><th>State</th></tr></thead>
+            <tbody id="drawer-conns-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="dtab-alerts" class="dtab-panel">
+        <div id="drawer-alerts-list" class="stack"></div>
+      </div>
+
+      <div id="dtab-syslog" class="dtab-panel">
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Time</th><th>Type</th><th>Process</th><th>Message</th></tr></thead>
+            <tbody id="drawer-syslog-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

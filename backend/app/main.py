@@ -1,0 +1,939 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import secrets
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from .collectors.adguard import AdGuardClient
+from .collectors.router_ssh import RouterSSHClient
+from .collectors.syslog_server import SyslogServer
+from .config import settings
+from .db import Database, utc_now_iso
+from .detection.engine import (
+    DetectionEngine,
+    VPN_PORTS_LABELS,
+    VPN_PROTOCOLS_LABELS,
+    detect_dtls_ssl_vpn_by_ip,
+    detect_vpn_domain_label,
+)
+from .threat_intel import ThreatIntelManager
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+logger = logging.getLogger("flint-sentinel")
+
+
+class AppState:
+    def __init__(self) -> None:
+        self.db = Database()
+        self.ssh = RouterSSHClient()
+        self.adguard = AdGuardClient()
+        self.threat_intel = ThreatIntelManager(self.db)
+        self.engine = DetectionEngine(self.db, threat_intel=self.threat_intel)
+        self.syslog: SyslogServer | None = None
+        self.bg_tasks: list[asyncio.Task] = []
+
+        self.router_status: dict[str, Any] = {"ok": False, "last_poll": None, "error": "Not polled yet"}
+        self.adguard_status: dict[str, Any] = {"ok": False, "last_poll": None, "error": "Not polled yet"}
+        self.syslog_status: dict[str, Any] = {"running": False, "port": settings.syslog_port, "received": 0, "error": ""}
+        self.router_threat_count: int = 0
+        self.live_connections: list[dict[str, Any]] = []
+        self.active_macs: set[str] = set()
+
+
+state = AppState()
+
+
+async def handle_syslog_event(ev: dict[str, Any]) -> None:
+    state.syslog_status["received"] += 1
+    try:
+        await state.db.insert_syslog_event(ev)
+        await state.engine.process_syslog_event(ev)
+    except Exception as exc:
+        logger.warning("Failed to process syslog event: %s", exc)
+
+
+async def poll_router_once() -> None:
+    snap = await state.ssh.collect_snapshot()
+    state.router_status = {
+        "ok": snap.ok,
+        "last_poll": utc_now_iso(),
+        "error": snap.error,
+        "device_count": len(snap.devices),
+        "connection_count": len(snap.connections),
+        "quarantined_count": len(snap.quarantined_macs),
+    }
+    if snap.ok:
+        state.live_connections = snap.connections
+        state.active_macs = {d["mac"].lower() for d in snap.devices}
+        await state.engine.process_router_snapshot(snap.devices, snap.connections, snap.quarantined_macs)
+
+
+async def poll_adguard_once() -> None:
+    status_res = await state.adguard.get_status()
+    ok, events, err = await state.adguard.fetch_querylog(limit=150)
+    state.adguard_status = {
+        "ok": ok and status_res.get("ok", False),
+        "last_poll": utc_now_iso(),
+        "error": err or status_res.get("error", ""),
+        "protection_enabled": (status_res.get("data") or {}).get("protection_enabled"),
+        "version": (status_res.get("data") or {}).get("version"),
+    }
+    if ok and events:
+        inserted = await state.db.insert_dns_events(events)
+        if inserted > 0:
+            await state.engine.process_dns_events(events[:inserted])
+    if status_res.get("ok"):
+        auto_names = await state.adguard.get_auto_client_names()
+        if auto_names:
+            await state.db.backfill_hostnames_by_ip(auto_names)
+
+
+async def router_poll_loop() -> None:
+    while True:
+        try:
+            await poll_router_once()
+        except Exception as exc:
+            logger.warning("Router poll error: %s", exc)
+        await asyncio.sleep(30)
+
+
+async def adguard_poll_loop() -> None:
+    while True:
+        try:
+            await poll_adguard_once()
+        except Exception as exc:
+            logger.warning("AdGuard poll error: %s", exc)
+        await asyncio.sleep(15)
+
+
+async def threat_intel_refresh_loop() -> None:
+    # Refresh every 6 hours; initial cache load happens at startup
+    while True:
+        await asyncio.sleep(6 * 3600)
+        try:
+            await state.threat_intel.refresh_feeds()
+        except Exception as exc:
+            logger.warning("Scheduled threat-intel refresh error: %s", exc)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    await state.db.connect()
+    await state.threat_intel.init()
+    state.syslog = SyslogServer(settings.syslog_bind_host, settings.syslog_port, handle_syslog_event)
+    try:
+        await state.syslog.start()
+        state.syslog_status["running"] = True
+        logger.info("Syslog UDP listener started on %s:%s", settings.syslog_bind_host, settings.syslog_port)
+    except Exception as exc:
+        state.syslog_status["running"] = False
+        state.syslog_status["error"] = str(exc)
+        logger.warning("Could not start syslog listener: %s", exc)
+
+    state.bg_tasks = [
+        asyncio.create_task(router_poll_loop()),
+        asyncio.create_task(adguard_poll_loop()),
+        asyncio.create_task(threat_intel_refresh_loop()),
+    ]
+    yield
+    for task in state.bg_tasks:
+        task.cancel()
+    if state.syslog:
+        state.syslog.stop()
+    await state.db.close()
+
+
+app = FastAPI(
+    title="Flint Sentinel",
+    description="Home network security monitor, DNS filter controller, and lightweight IPS for GL.iNet Flint 3.",
+    version="0.2.0",
+    lifespan=lifespan,
+)
+
+
+class DeviceUpdatePayload(BaseModel):
+    is_known: bool | None = None
+    friendly_name: str | None = None
+    group_tag: str | None = None
+    notes: str | None = None
+
+
+def _attach_device(
+    item: dict[str, Any],
+    by_ip: dict[str, dict[str, Any]],
+    by_mac: dict[str, dict[str, Any]],
+    *,
+    ip_key: str = "src_ip",
+    mac_key: str = "device_mac",
+) -> dict[str, Any]:
+    mac = (item.get(mac_key) or "").lower()
+    ip = item.get(ip_key) or ""
+    dev = by_mac.get(mac) or by_ip.get(ip)
+    out = dict(item)
+    if dev:
+        out["device_name"] = dev["display_name"]
+        out["device_group"] = dev["group_tag"]
+        out["resolved_mac"] = dev["mac"]
+    else:
+        out["device_name"] = ""
+        out["device_group"] = ""
+        out["resolved_mac"] = mac
+    return out
+
+
+class DomainPayload(BaseModel):
+    domain: str
+
+
+class IPBlockPayload(BaseModel):
+    ip: str
+
+
+class DeviceFilteringPayload(BaseModel):
+    use_global_settings: bool = False
+    filtering_enabled: bool = True
+    safebrowsing_enabled: bool = False
+    parental_enabled: bool = False
+    safesearch_enabled: bool = False
+    use_global_blocked_services: bool = False
+    blocked_services: list[str] = []
+
+
+class DevicePresetPayload(BaseModel):
+    preset_id: str
+    enable: bool = True
+
+
+class AntiBypassPayload(BaseModel):
+    force_dns: bool | None = None
+    block_dot: bool | None = None
+    block_doh_ips: bool | None = None
+    block_dns_v6: bool | None = None
+
+
+class ThreatFeedUpdatePayload(BaseModel):
+    enabled: bool | None = None
+    enforce_ips: bool | None = None
+
+
+class GlobalFirewallModePayload(BaseModel):
+    default_vpn_mode: str  # allow | deny | deny_strict
+
+
+class DeviceFirewallPolicyPayload(BaseModel):
+    vpn_policy: str | None = None  # inherit | allow | block | block_strict
+    block_router_admin: bool | None = None
+    sync_vpn_domains: bool = True
+
+
+class CustomFirewallRulePayload(BaseModel):
+    name: str
+    src: str = "lan"
+    dest: str = "wan"
+    target: str = "REJECT"  # REJECT | DROP | ACCEPT
+    proto: str = "tcp udp"
+    src_ip: str = ""
+    src_mac: str = ""
+    dest_ip: str = ""
+    dest_port: str = ""
+    log: bool = True
+
+
+class ToggleFirewallRulePayload(BaseModel):
+    enabled: bool
+
+
+FIREWALL_RULE_TEMPLATES: list[dict[str, Any]] = [
+    {
+        "id": "block_outbound_ssh",
+        "name": "Block Outbound SSH (Port 22)",
+        "description": "Stops LAN or selected Watchlist devices from SSH-ing out to external servers or VPS attack boxes.",
+        "src": "lan",
+        "dest": "wan",
+        "target": "REJECT",
+        "proto": "tcp",
+        "dest_port": "22",
+    },
+    {
+        "id": "block_tor_ports",
+        "name": "Block Outbound Tor Ports",
+        "description": "Blocks common Tor ORPort/Directory/SOCKS ports (9001, 9030, 9050, 9150).",
+        "src": "lan",
+        "dest": "wan",
+        "target": "REJECT",
+        "proto": "tcp",
+        "dest_port": "9001 9030 9050 9150",
+    },
+    {
+        "id": "block_smb_rdp",
+        "name": "Block Outbound SMB & RDP (445, 3389)",
+        "description": "Blocks outbound Windows file-sharing (SMB 445) and Remote Desktop (RDP 3389) to the internet.",
+        "src": "lan",
+        "dest": "wan",
+        "target": "REJECT",
+        "proto": "tcp",
+        "dest_port": "445 3389",
+    },
+    {
+        "id": "block_bittorrent",
+        "name": "Block BitTorrent Ports (6881-6889)",
+        "description": "Blocks standard BitTorrent peer-to-peer ports outbound.",
+        "src": "lan",
+        "dest": "wan",
+        "target": "REJECT",
+        "proto": "tcp udp",
+        "dest_port": "6881-6889",
+    },
+    {
+        "id": "block_telnet_ftp",
+        "name": "Block Insecure Telnet & FTP (21, 23)",
+        "description": "Blocks legacy plaintext FTP and Telnet outbound.",
+        "src": "lan",
+        "dest": "wan",
+        "target": "REJECT",
+        "proto": "tcp",
+        "dest_port": "21 23",
+    },
+]
+
+
+async def _sync_firewall_policies_to_router() -> dict[str, Any]:
+    mode = (await state.db.get_meta("default_vpn_mode")) or "allow"
+    devices = await state.db.list_devices()
+    vpn_allowed: list[str] = []
+    vpn_blocked: list[str] = []
+    vpn_strict: list[str] = []
+    admin_blocked: list[str] = []
+
+    for d in devices:
+        mac = d["mac"]
+        vp = d.get("vpn_policy") or "inherit"
+        if vp == "allow":
+            vpn_allowed.append(mac)
+        elif vp == "block":
+            vpn_blocked.append(mac)
+        elif vp == "block_strict":
+            vpn_blocked.append(mac)
+            vpn_strict.append(mac)
+        if d.get("block_router_admin"):
+            admin_blocked.append(mac)
+
+    return await state.ssh.sync_firewall_policies(
+        default_vpn_mode=mode,
+        vpn_allowed_macs=vpn_allowed,
+        vpn_blocked_macs=vpn_blocked,
+        vpn_strict_macs=vpn_strict,
+        admin_blocked_macs=admin_blocked,
+    )
+
+
+@app.get("/api/health")
+async def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "router_host": settings.router_host,
+        "ssh_key_exists": settings.resolved_ssh_key_path.exists(),
+        "router": state.router_status,
+        "adguard": state.adguard_status,
+        "syslog": state.syslog_status,
+    }
+
+
+@app.get("/api/overview")
+async def overview() -> dict[str, Any]:
+    stats = await state.db.overview_stats()
+    by_ip, by_mac = await state.db.get_device_maps()
+    alerts = [
+        _attach_device(a, by_ip, by_mac, ip_key="src_ip", mac_key="device_mac")
+        for a in await state.db.list_alerts(limit=15, unacked_only=True)
+    ]
+    stats["top_dns_clients"] = [
+        _attach_device(c, by_ip, by_mac, ip_key="client_ip", mac_key="client_mac")
+        for c in stats.get("top_dns_clients", [])
+    ]
+    return {
+        "stats": stats,
+        "router": state.router_status,
+        "adguard": state.adguard_status,
+        "syslog": state.syslog_status,
+        "recent_alerts": alerts,
+    }
+
+
+@app.post("/api/collect/now")
+async def collect_now() -> dict[str, Any]:
+    await asyncio.gather(poll_router_once(), poll_adguard_once())
+    return {
+        "router": state.router_status,
+        "adguard": state.adguard_status,
+    }
+
+
+@app.get("/api/devices")
+async def list_devices(
+    group_tag: str = Query(""),
+    search: str = Query(""),
+    active_only: bool = Query(False),
+) -> dict[str, Any]:
+    devices = await state.db.list_devices(group_tag=group_tag, search=search)
+    for d in devices:
+        d["is_online"] = d["mac"] in state.active_macs if state.active_macs else True
+    if active_only and state.active_macs:
+        devices = [d for d in devices if d["is_online"]]
+    return {"devices": devices}
+
+
+@app.post("/api/devices/prune-stale")
+async def prune_stale_devices() -> dict[str, Any]:
+    removed = await state.db.prune_stale_unnamed_devices(active_macs=state.active_macs)
+    return {"ok": True, "removed": removed}
+
+
+@app.get("/api/devices/{mac}/timeline")
+async def device_timeline(mac: str, limit: int = Query(80, ge=10, le=300)) -> dict[str, Any]:
+    timeline = await state.db.get_device_timeline(mac, state.live_connections, limit=limit)
+    if timeline is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+    return timeline
+
+
+@app.patch("/api/devices/{mac}")
+async def update_device(mac: str, body: DeviceUpdatePayload) -> dict[str, Any]:
+    try:
+        ok = await state.db.update_device_flags(
+            mac,
+            is_known=body.is_known,
+            friendly_name=body.friendly_name,
+            group_tag=body.group_tag,
+            notes=body.notes,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not ok:
+        raise HTTPException(status_code=404, detail="Device not found")
+    return {"ok": True, "device": await state.db.get_device(mac)}
+
+
+@app.post("/api/devices/{mac}/quarantine")
+async def quarantine_device(mac: str) -> dict[str, Any]:
+    try:
+        await state.ssh.quarantine_mac(mac)
+        await state.db.update_device_flags(mac, is_quarantined=True)
+        await state.db.create_alert(
+            severity="medium",
+            category="ips_action",
+            title=f"Device {mac} quarantined via nftables",
+            details="Outbound and forwarded traffic from this MAC is now dropped on the Flint 3.",
+            device_mac=mac.lower(),
+        )
+        return {"ok": True, "mac": mac.lower(), "quarantined": True}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.delete("/api/devices/{mac}/quarantine")
+async def unquarantine_device(mac: str) -> dict[str, Any]:
+    try:
+        await state.ssh.unquarantine_mac(mac)
+        await state.db.update_device_flags(mac, is_quarantined=False)
+        return {"ok": True, "mac": mac.lower(), "quarantined": False}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/ips/block-ip")
+async def ips_block_ip(body: IPBlockPayload) -> dict[str, Any]:
+    try:
+        await state.ssh.block_ip(body.ip)
+        return {"ok": True, "ip": body.ip}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/ips/block-ip")
+async def ips_unblock_ip(ip: str = Query(...)) -> dict[str, Any]:
+    try:
+        await state.ssh.unblock_ip(ip)
+        return {"ok": True, "ip": ip}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/router/anti-bypass")
+async def get_anti_bypass() -> dict[str, Any]:
+    return await state.ssh.get_anti_bypass_status()
+
+
+@app.post("/api/router/anti-bypass")
+async def update_anti_bypass(body: AntiBypassPayload) -> dict[str, Any]:
+    try:
+        return await state.ssh.update_anti_bypass_rules(
+            force_dns=body.force_dns,
+            block_dot=body.block_dot,
+            block_doh_ips=body.block_doh_ips,
+            block_dns_v6=body.block_dns_v6,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/threat-intel")
+async def get_threat_intel() -> dict[str, Any]:
+    feeds = await state.db.list_threat_feeds()
+    state.router_threat_count = await state.ssh.get_threat_ips_count()
+    return {
+        "feeds": feeds,
+        "summary": {
+            **state.threat_intel.summary(),
+            "router_enforced_ips": state.router_threat_count,
+        },
+    }
+
+
+@app.post("/api/threat-intel/refresh")
+async def refresh_threat_intel() -> dict[str, Any]:
+    results = await state.threat_intel.refresh_feeds()
+    feeds = await state.db.list_threat_feeds()
+    return {
+        "ok": True,
+        "results": results,
+        "feeds": feeds,
+        "summary": {
+            **state.threat_intel.summary(),
+            "router_enforced_ips": state.router_threat_count,
+        },
+    }
+
+
+@app.patch("/api/threat-intel/feeds/{feed_id}")
+async def update_threat_feed(feed_id: str, body: ThreatFeedUpdatePayload) -> dict[str, Any]:
+    ok = await state.db.update_threat_feed(
+        feed_id,
+        enabled=body.enabled,
+        enforce_ips=body.enforce_ips,
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail="Threat feed not found")
+    await state.threat_intel.load_from_cache()
+    return {"ok": True, "feeds": await state.db.list_threat_feeds(), "summary": state.threat_intel.summary()}
+
+
+@app.post("/api/threat-intel/sync-router")
+async def sync_threat_intel_to_router() -> dict[str, Any]:
+    cidrs = await state.threat_intel.get_router_enforcement_cidrs()
+    if not cidrs:
+        raise HTTPException(
+            status_code=400,
+            detail="No IP threat feeds loaded with IPS enforcement enabled. Click 'Update Feeds Now' first.",
+        )
+    try:
+        pushed = await state.ssh.sync_threat_ips(cidrs)
+        state.router_threat_count = await state.ssh.get_threat_ips_count()
+        return {
+            "ok": True,
+            "pushed_entries": pushed,
+            "router_enforced_ips": state.router_threat_count,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.delete("/api/threat-intel/sync-router")
+async def clear_threat_intel_on_router() -> dict[str, Any]:
+    try:
+        await state.ssh.clear_threat_ips()
+        state.router_threat_count = 0
+        return {"ok": True, "router_enforced_ips": 0}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/threat-intel/lookup")
+async def threat_intel_lookup(q: str = Query(..., min_length=2)) -> dict[str, Any]:
+    target = q.strip().lower()
+    ip_hits = state.threat_intel.match_ip(target)
+    domain_hits = state.threat_intel.match_domain(target)
+    return {
+        "query": target,
+        "matched": bool(ip_hits or domain_hits),
+        "ip_feeds": ip_hits,
+        "domain_feeds": domain_hits,
+    }
+
+
+@app.get("/api/firewall/policies")
+async def get_firewall_policies() -> dict[str, Any]:
+    mode = (await state.db.get_meta("default_vpn_mode")) or "allow"
+    devices = await state.db.list_devices()
+
+    # Spot devices currently holding active VPN-port/protocol conntrack flows OR recent VPN gateway DNS lookups
+    vpn_signals_by_ip: dict[str, set[str]] = {}
+    for c in state.live_connections:
+        src = c.get("src_ip") or ""
+        dport = c.get("dst_port")
+        proto = (c.get("proto") or "").lower()
+        if not src:
+            continue
+        if dport in VPN_PORTS_LABELS:
+            vpn_signals_by_ip.setdefault(src, set()).add(f"{VPN_PORTS_LABELS[dport]} (:{dport})")
+        elif proto in VPN_PROTOCOLS_LABELS:
+            vpn_signals_by_ip.setdefault(src, set()).add(VPN_PROTOCOLS_LABELS[proto])
+
+    for src, labels in detect_dtls_ssl_vpn_by_ip(state.live_connections).items():
+        vpn_signals_by_ip.setdefault(src, set()).update(labels)
+
+    for client_ip, domain in await state.db.list_recent_dns_pairs(hours=12):
+        label = detect_vpn_domain_label(domain)
+        if label:
+            vpn_signals_by_ip.setdefault(client_ip, set()).add(label)
+
+    enriched_devices = []
+    for d in devices:
+        vp = d.get("vpn_policy") or "inherit"
+        if vp == "allow":
+            effective = "allowed"
+        elif vp == "block":
+            effective = "blocked"
+        elif vp == "block_strict":
+            effective = "blocked_strict"
+        else:
+            effective = "blocked_strict" if mode == "deny_strict" else ("blocked" if mode == "deny" else "allowed")
+        enriched_devices.append(
+            {
+                **d,
+                "is_online": d["mac"] in state.active_macs if state.active_macs else True,
+                "effective_vpn": effective,
+                "active_vpn_tunnels": sorted(vpn_signals_by_ip.get(d.get("ip") or "", set()))[:6],
+            }
+        )
+
+    preview = await state.ssh.get_active_policy_rules_preview()
+    return {
+        "default_vpn_mode": mode,
+        "devices": enriched_devices,
+        "router_preview": preview,
+    }
+
+
+@app.post("/api/firewall/global-mode")
+async def set_global_firewall_mode(body: GlobalFirewallModePayload) -> dict[str, Any]:
+    mode = body.default_vpn_mode.strip().lower()
+    if mode not in ("allow", "deny", "deny_strict"):
+        raise HTTPException(status_code=400, detail="Mode must be 'allow', 'deny', or 'deny_strict'")
+    await state.db.set_meta("default_vpn_mode", mode)
+    try:
+        sync_res = await _sync_firewall_policies_to_router()
+        return {"ok": True, "default_vpn_mode": mode, "sync": sync_res}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.put("/api/firewall/devices/{mac}")
+async def update_device_firewall_policy(mac: str, body: DeviceFirewallPolicyPayload) -> dict[str, Any]:
+    dev = await state.db.get_device(mac)
+    if not dev:
+        raise HTTPException(status_code=404, detail="Device not found")
+    try:
+        await state.db.update_device_flags(
+            mac,
+            vpn_policy=body.vpn_policy,
+            block_router_admin=body.block_router_admin,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    domain_sync_error = ""
+    if body.sync_vpn_domains and body.vpn_policy in ("block", "block_strict", "allow"):
+        try:
+            await state.adguard.toggle_preset_for_client(
+                preset_id="vpn_providers",
+                enable=body.vpn_policy in ("block", "block_strict"),
+                mac=dev["mac"],
+                ip=dev.get("ip") or "",
+            )
+        except Exception as exc:
+            domain_sync_error = str(exc)
+
+    try:
+        sync_res = await _sync_firewall_policies_to_router()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Saved in DB, but Flint 3 nftables sync failed: {exc}") from exc
+
+    return {
+        "ok": True,
+        "device": await state.db.get_device(mac),
+        "sync": sync_res,
+        "domain_sync_error": domain_sync_error,
+    }
+
+
+@app.post("/api/firewall/sync")
+async def sync_firewall_policies_now() -> dict[str, Any]:
+    try:
+        res = await _sync_firewall_policies_to_router()
+        return {"ok": True, "sync": res}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/firewall/rules")
+async def get_firewall_rules() -> dict[str, Any]:
+    fw = await state.ssh.get_firewall_overview()
+    devices = await state.db.list_devices()
+    for d in devices:
+        d["is_online"] = d["mac"] in state.active_macs if state.active_macs else True
+    return {
+        **fw,
+        "templates": FIREWALL_RULE_TEMPLATES,
+        "devices": devices,
+    }
+
+
+@app.post("/api/firewall/rules")
+async def create_firewall_rule(body: CustomFirewallRulePayload) -> dict[str, Any]:
+    section_id = f"fs_rule_{secrets.token_hex(4)}"
+    try:
+        fw = await state.ssh.create_custom_firewall_rule(
+            section_id=section_id,
+            name=body.name,
+            src=body.src,
+            dest=body.dest,
+            target=body.target,
+            proto=body.proto,
+            src_ip=body.src_ip,
+            src_mac=body.src_mac,
+            dest_ip=body.dest_ip,
+            dest_port=body.dest_port,
+            log=body.log,
+            enabled=True,
+        )
+        return {"ok": True, "section_id": section_id, **fw}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.patch("/api/firewall/rules/{section_id}")
+async def toggle_firewall_rule(section_id: str, body: ToggleFirewallRulePayload) -> dict[str, Any]:
+    try:
+        fw = await state.ssh.toggle_custom_firewall_rule(section_id, body.enabled)
+        return {"ok": True, **fw}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.delete("/api/firewall/rules/{section_id}")
+async def delete_firewall_rule(section_id: str) -> dict[str, Any]:
+    try:
+        fw = await state.ssh.delete_custom_firewall_rule(section_id)
+        return {"ok": True, **fw}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/dns")
+async def list_dns(
+    limit: int = Query(100, ge=1, le=500),
+    search: str = Query(""),
+    client_ip: str = Query(""),
+    blocked_only: bool = Query(False),
+) -> dict[str, Any]:
+    by_ip, by_mac = await state.db.get_device_maps()
+    events = [
+        _attach_device(e, by_ip, by_mac, ip_key="client_ip", mac_key="client_mac")
+        for e in await state.db.list_dns_events(
+            limit=limit,
+            search=search,
+            client_ip=client_ip,
+            blocked_only=blocked_only,
+        )
+    ]
+    return {"events": events}
+
+
+@app.get("/api/dns/rules")
+async def list_dns_rules() -> dict[str, Any]:
+    ok, rules, err = await state.adguard.get_user_rules()
+    return {"ok": ok, "rules": rules, "error": err}
+
+
+@app.post("/api/dns/block")
+async def block_domain(body: DomainPayload) -> dict[str, Any]:
+    try:
+        rules = await state.adguard.block_domain(body.domain)
+        return {"ok": True, "rules": rules}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/dns/block")
+async def unblock_domain(domain: str = Query(...)) -> dict[str, Any]:
+    try:
+        rules = await state.adguard.unblock_domain(domain)
+        return {"ok": True, "rules": rules}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/adguard/services")
+async def list_adguard_services() -> dict[str, Any]:
+    ok, services, err = await state.adguard.get_all_services()
+    return {"ok": ok, "services": services, "error": err}
+
+
+@app.get("/api/devices/{mac}/filtering")
+async def get_device_filtering(mac: str) -> dict[str, Any]:
+    dev = await state.db.get_device(mac)
+    if not dev:
+        raise HTTPException(status_code=404, detail="Device not found")
+    return await state.adguard.get_device_policy(dev["mac"], dev.get("ip") or "")
+
+
+@app.put("/api/devices/{mac}/filtering")
+async def update_device_filtering(mac: str, body: DeviceFilteringPayload) -> dict[str, Any]:
+    dev = await state.db.get_device(mac)
+    if not dev:
+        raise HTTPException(status_code=404, detail="Device not found")
+    try:
+        return await state.adguard.upsert_device_policy(
+            display_name=dev["display_name"],
+            mac=dev["mac"],
+            ip=dev.get("ip") or "",
+            use_global_settings=body.use_global_settings,
+            filtering_enabled=body.filtering_enabled,
+            safebrowsing_enabled=body.safebrowsing_enabled,
+            parental_enabled=body.parental_enabled,
+            safesearch_enabled=body.safesearch_enabled,
+            use_global_blocked_services=body.use_global_blocked_services,
+            blocked_services=body.blocked_services,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/devices/{mac}/filtering/domain")
+async def block_device_domain(mac: str, body: DomainPayload) -> dict[str, Any]:
+    dev = await state.db.get_device(mac)
+    if not dev:
+        raise HTTPException(status_code=404, detail="Device not found")
+    client_ident = dev.get("ip") or dev["mac"]
+    try:
+        await state.adguard.block_domains_for_client([body.domain], client_ident)
+        return await state.adguard.get_device_policy(dev["mac"], dev.get("ip") or "")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/devices/{mac}/filtering/domain")
+async def unblock_device_domain(mac: str, domain: str = Query(...)) -> dict[str, Any]:
+    dev = await state.db.get_device(mac)
+    if not dev:
+        raise HTTPException(status_code=404, detail="Device not found")
+    idents = {x.lower().strip() for x in (dev.get("ip") or "", dev["mac"]) if x}
+    try:
+        await state.adguard.unblock_domains_for_client([domain], idents)
+        return await state.adguard.get_device_policy(dev["mac"], dev.get("ip") or "")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/devices/{mac}/filtering/preset")
+async def toggle_device_preset(mac: str, body: DevicePresetPayload) -> dict[str, Any]:
+    dev = await state.db.get_device(mac)
+    if not dev:
+        raise HTTPException(status_code=404, detail="Device not found")
+    try:
+        return await state.adguard.toggle_preset_for_client(
+            preset_id=body.preset_id,
+            enable=body.enable,
+            mac=dev["mac"],
+            ip=dev.get("ip") or "",
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/syslog")
+async def list_syslog(
+    limit: int = Query(150, ge=1, le=500),
+    search: str = Query(""),
+    event_type: str = Query(""),
+) -> dict[str, Any]:
+    by_ip, by_mac = await state.db.get_device_maps()
+    events = [
+        _attach_device(e, by_ip, by_mac, ip_key="src_ip", mac_key="device_mac")
+        for e in await state.db.list_syslog_events(limit=limit, search=search, event_type=event_type)
+    ]
+    return {"events": events}
+
+
+@app.get("/api/connections")
+async def list_connections(search: str = Query("")) -> dict[str, Any]:
+    by_ip, by_mac = await state.db.get_device_maps()
+    enriched = []
+    for c in state.live_connections:
+        item = _attach_device(c, by_ip, by_mac, ip_key="src_ip", mac_key="src_mac")
+        dst_dev = by_ip.get(c.get("dst_ip") or "")
+        item["dst_device_name"] = dst_dev["display_name"] if dst_dev else ""
+        item["dst_resolved_mac"] = dst_dev["mac"] if dst_dev else ""
+        enriched.append(item)
+    if search:
+        s = search.lower()
+        enriched = [
+            c
+            for c in enriched
+            if s in (c.get("src_ip") or "").lower()
+            or s in (c.get("dst_ip") or "").lower()
+            or s in (c.get("device_name") or "").lower()
+            or s in (c.get("dst_device_name") or "").lower()
+            or s in str(c.get("dst_port") or "")
+            or s in (c.get("proto") or "").lower()
+        ]
+    return {"connections": enriched[:250], "total": len(enriched)}
+
+
+@app.get("/api/alerts")
+async def list_alerts(
+    limit: int = Query(100, ge=1, le=500),
+    unacked_only: bool = Query(False),
+) -> dict[str, Any]:
+    by_ip, by_mac = await state.db.get_device_maps()
+    alerts = [
+        _attach_device(a, by_ip, by_mac, ip_key="src_ip", mac_key="device_mac")
+        for a in await state.db.list_alerts(limit=limit, unacked_only=unacked_only)
+    ]
+    return {"alerts": alerts}
+
+
+@app.post("/api/alerts/{alert_id}/ack")
+async def ack_alert(alert_id: int) -> dict[str, Any]:
+    ok = await state.db.ack_alert(alert_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Alert not found")
+    return {"ok": True}
+
+
+FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend"
+if FRONTEND_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+
+@app.get("/")
+async def index():
+    index_file = FRONTEND_DIR / "index.html"
+    if not index_file.exists():
+        return {"message": "Flint Sentinel API running. Frontend not found."}
+    return FileResponse(str(index_file))
