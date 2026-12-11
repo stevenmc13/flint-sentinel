@@ -53,6 +53,7 @@ class AppState:
         self.router_threat_count: int = 0
         self.live_connections: list[dict[str, Any]] = []
         self.active_macs: set[str] = set()
+        self.reconcile_lock = asyncio.Lock()
 
 
 state = AppState()
@@ -67,8 +68,112 @@ async def handle_syslog_event(ev: dict[str, Any]) -> None:
         logger.warning("Failed to process syslog event: %s", exc)
 
 
+async def _load_blocked_ips() -> list[str]:
+    raw = await state.db.get_meta("blocked_ips")
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return [str(x).strip() for x in parsed if str(x).strip()] if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+async def _reconcile_router_after_reboot(snap: Any) -> list[str]:
+    """Detect missing RAM-only inet flint_sentinel table/chains (e.g. after a Flint 3 reboot) and restore them."""
+    async with state.reconcile_lock:
+        # One-time baseline detection of whether threat_ips was already synced before this feature existed
+        ti_flag = await state.db.get_meta("threat_ips_synced")
+        if snap.ips_table_present and ti_flag is None:
+            try:
+                cnt = await state.ssh.get_threat_ips_count()
+                state.router_threat_count = cnt
+                await state.db.set_meta("threat_ips_synced", "1" if cnt > 0 else "0")
+            except Exception:
+                pass
+
+        if snap.ips_table_present and snap.policy_chains_present:
+            return []
+
+        devices = await state.db.list_devices()
+        mode = (await state.db.get_meta("default_vpn_mode")) or "allow"
+        blocked_gateways = await _load_blocked_vpn_gateways()
+        blocked_ips = await _load_blocked_ips()
+        quarantined_macs = [
+            d["mac"].lower()
+            for d in devices
+            if d.get("is_quarantined") and not is_sentinel_host(mac=d["mac"], ip=d.get("ip") or "")
+        ]
+        has_vpn_or_admin = (
+            mode != "allow"
+            or any((d.get("vpn_policy") or "inherit") != "inherit" for d in devices)
+            or any(
+                d.get("block_router_admin") and not is_sentinel_host(mac=d["mac"], ip=d.get("ip") or "")
+                for d in devices
+            )
+            or any(bool(v) for v in blocked_gateways.values())
+        )
+        should_restore_threat_ips = (await state.db.get_meta("threat_ips_synced")) == "1"
+
+        restored: list[str] = []
+
+        if not snap.policy_chains_present and has_vpn_or_admin:
+            try:
+                sync_res = await _sync_firewall_policies_to_router(drop_all_blocked=False, allow_poll=False)
+                restored.append(
+                    f"VPN/Admin policies (mode={sync_res.get('default_vpn_mode', mode)}, "
+                    f"admin_lockout={sync_res.get('admin_blocked_count', 0)})"
+                )
+            except Exception as exc:
+                logger.warning("Auto-restore of VPN/Admin policies after router reboot failed: %s", exc)
+
+        if not snap.ips_table_present:
+            if quarantined_macs or blocked_ips:
+                try:
+                    set_res = await state.ssh.restore_ips_sets(
+                        quarantined_macs=quarantined_macs,
+                        blocked_ips=blocked_ips,
+                    )
+                    if set_res["quarantined_macs"]:
+                        snap.quarantined_macs = sorted(set(snap.quarantined_macs) | set(quarantined_macs))
+                        restored.append(f"{set_res['quarantined_macs']} quarantined MAC(s)")
+                    if set_res["blocked_ips"]:
+                        restored.append(f"{set_res['blocked_ips']} blocked IP(s)")
+                except Exception as exc:
+                    logger.warning("Auto-restore of IPS sets after router reboot failed: %s", exc)
+
+            if should_restore_threat_ips:
+                try:
+                    cidrs = await state.threat_intel.get_router_enforcement_cidrs()
+                    if cidrs:
+                        pushed = await state.ssh.sync_threat_ips(cidrs)
+                        state.router_threat_count = pushed
+                        restored.append(f"{pushed:,} Threat Intel IPS CIDRs")
+                except Exception as exc:
+                    logger.warning("Auto-restore of Threat Intel IPS set after router reboot failed: %s", exc)
+
+        if restored:
+            summary = ", ".join(restored)
+            logger.info("Flint 3 reboot/flush detected — auto-restored: %s", summary)
+            await state.db.create_alert(
+                severity="low",
+                category="router_recovery",
+                title="Flint 3 reboot detected — restored Sentinel firewall & IPS rules",
+                details=f"Automatically re-applied RAM-only nftables policies after router reconnect: {summary}.",
+                dedupe_hash="router_nft_recovery",
+                cooldown_minutes=10,
+            )
+        return restored
+
+
 async def poll_router_once(*, allow_auto_drop: bool = True) -> None:
     snap = await state.ssh.collect_snapshot()
+    if snap.ok:
+        try:
+            await _reconcile_router_after_reboot(snap)
+        except Exception as exc:
+            logger.warning("Post-reboot nftables reconciliation error: %s", exc)
+
     state.router_status = {
         "ok": snap.ok,
         "last_poll": utc_now_iso(),
@@ -630,18 +735,26 @@ async def unquarantine_device(mac: str) -> dict[str, Any]:
 
 @app.post("/api/ips/block-ip")
 async def ips_block_ip(body: IPBlockPayload) -> dict[str, Any]:
+    clean_ip = body.ip.strip()
     try:
-        await state.ssh.block_ip(body.ip)
-        return {"ok": True, "ip": body.ip}
+        await state.ssh.block_ip(clean_ip)
+        current = set(await _load_blocked_ips())
+        current.add(clean_ip)
+        await state.db.set_meta("blocked_ips", json.dumps(sorted(current)))
+        return {"ok": True, "ip": clean_ip}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.delete("/api/ips/block-ip")
 async def ips_unblock_ip(ip: str = Query(...)) -> dict[str, Any]:
+    clean_ip = ip.strip()
     try:
-        await state.ssh.unblock_ip(ip)
-        return {"ok": True, "ip": ip}
+        await state.ssh.unblock_ip(clean_ip)
+        current = set(await _load_blocked_ips())
+        current.discard(clean_ip)
+        await state.db.set_meta("blocked_ips", json.dumps(sorted(current)))
+        return {"ok": True, "ip": clean_ip}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -716,6 +829,7 @@ async def sync_threat_intel_to_router() -> dict[str, Any]:
     try:
         pushed = await state.ssh.sync_threat_ips(cidrs)
         state.router_threat_count = await state.ssh.get_threat_ips_count()
+        await state.db.set_meta("threat_ips_synced", "1")
         return {
             "ok": True,
             "pushed_entries": pushed,
@@ -730,6 +844,7 @@ async def clear_threat_intel_on_router() -> dict[str, Any]:
     try:
         await state.ssh.clear_threat_ips()
         state.router_threat_count = 0
+        await state.db.set_meta("threat_ips_synced", "0")
         return {"ok": True, "router_enforced_ips": 0}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc

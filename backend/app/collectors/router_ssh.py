@@ -79,6 +79,8 @@ class RouterSnapshot:
     devices: list[dict[str, Any]] = field(default_factory=list)
     connections: list[dict[str, Any]] = field(default_factory=list)
     quarantined_macs: list[str] = field(default_factory=list)
+    ips_table_present: bool = False
+    policy_chains_present: bool = False
 
 
 class RouterSSHClient:
@@ -115,7 +117,10 @@ class RouterSSHClient:
             "echo '===STATIC==='; uci show dhcp 2>/dev/null | grep -E '\\.(name|mac|ip)=' || true; "
             "echo '===NEIGH==='; ip -4 neigh show 2>/dev/null || true; "
             "echo '===CONNTRACK==='; conntrack -L 2>/dev/null | head -n 1500 || true; "
-            "echo '===QUARANTINE==='; nft list set inet flint_sentinel quarantined_macs 2>/dev/null || true"
+            "echo '===QUARANTINE==='; nft list set inet flint_sentinel quarantined_macs 2>/dev/null || true; "
+            "echo '===SENTINEL_STATE==='; "
+            "nft list table inet flint_sentinel >/dev/null 2>&1 && echo 'TABLE=1' || echo 'TABLE=0'; "
+            "nft list chain inet flint_sentinel policy_forward >/dev/null 2>&1 && echo 'POLICY=1' || echo 'POLICY=0'"
         )
         try:
             raw = await self.run(cmd, timeout=15)
@@ -236,11 +241,17 @@ class RouterSSHClient:
             for m in re.findall(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", "\n".join(sections.get("QUARANTINE", [])))
         ]
 
+        state_lines = {line.strip() for line in sections.get("SENTINEL_STATE", [])}
+        ips_table_present = "TABLE=1" in state_lines
+        policy_chains_present = "POLICY=1" in state_lines
+
         return RouterSnapshot(
             ok=True,
             devices=list(devices_by_mac.values()),
             connections=connections,
             quarantined_macs=sorted(set(quarantined_macs)),
+            ips_table_present=ips_table_present,
+            policy_chains_present=policy_chains_present,
         )
 
     async def ensure_ips_table(self) -> None:
@@ -270,6 +281,33 @@ class RouterSSHClient:
             "nft add rule inet flint_sentinel input_guard ip saddr @threat_ips drop"
         )
         await self.run(script, timeout=15)
+
+    async def restore_ips_sets(
+        self,
+        *,
+        quarantined_macs: list[str],
+        blocked_ips: list[str],
+    ) -> dict[str, int]:
+        """Atomically restore quarantined_macs and blocked_ips sets on the Flint 3 after a reboot."""
+        valid_macs = sorted({m.lower().strip() for m in quarantined_macs if MAC_RE.match(m.lower().strip())})
+        valid_ips = sorted(
+            {
+                ip.strip()
+                for ip in blocked_ips
+                if re.match(r"^\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?$", (ip or "").strip())
+            }
+        )
+        if not valid_macs and not valid_ips:
+            return {"quarantined_macs": 0, "blocked_ips": 0}
+
+        await self.ensure_ips_table()
+        lines: list[str] = []
+        if valid_macs:
+            lines.append(f"add element inet flint_sentinel quarantined_macs {{ {', '.join(valid_macs)} }}")
+        if valid_ips:
+            lines.append(f"add element inet flint_sentinel blocked_ips {{ {', '.join(valid_ips)} }}")
+        await self.run("nft -f -", timeout=20, input_text="\n".join(lines) + "\n")
+        return {"quarantined_macs": len(valid_macs), "blocked_ips": len(valid_ips)}
 
     async def sync_threat_ips(self, cidrs: list[str]) -> int:
         """Atomically replace the threat_ips nftables set on the Flint 3 via nft -f -."""
