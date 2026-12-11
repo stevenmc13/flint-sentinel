@@ -23,6 +23,17 @@ fi
 
 APP_HOST="${APP_HOST:-127.0.0.1}"
 APP_PORT="${APP_PORT:-8080}"
+SSL_ENABLED="${SSL_ENABLED:-false}"
+SSL_CERTFILE="${SSL_CERTFILE:-data/certs/sentinel.crt}"
+SSL_KEYFILE="${SSL_KEYFILE:-data/certs/sentinel.key}"
+[[ "${SSL_CERTFILE}" != /* ]] && SSL_CERTFILE="${PROJECT_ROOT}/${SSL_CERTFILE}"
+[[ "${SSL_KEYFILE}" != /* ]] && SSL_KEYFILE="${PROJECT_ROOT}/${SSL_KEYFILE}"
+SSL_LOWER="$(echo "${SSL_ENABLED}" | tr '[:upper:]' '[:lower:]')"
+USE_SSL=0
+if [[ "${SSL_LOWER}" == "true" || "${SSL_LOWER}" == "1" || "${SSL_LOWER}" == "yes" ]]; then
+  USE_SSL=1
+fi
+SCHEME="$([[ "${USE_SSL}" -eq 1 ]] && echo "https" || echo "http")"
 UVICORN_BIN="${PROJECT_ROOT}/.venv/bin/uvicorn"
 LOG_DIR="${PROJECT_ROOT}/data/logs"
 ACTION="${1:-dry-run}"
@@ -44,6 +55,13 @@ usage() {
 }
 
 render_launchd_plist() {
+  local ssl_args=""
+  if [[ "${USE_SSL}" -eq 1 ]]; then
+    ssl_args="    <string>--ssl-certfile</string>
+    <string>${SSL_CERTFILE}</string>
+    <string>--ssl-keyfile</string>
+    <string>${SSL_KEYFILE}</string>"
+  fi
   cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -61,6 +79,7 @@ render_launchd_plist() {
     <string>${APP_HOST}</string>
     <string>--port</string>
     <string>${APP_PORT}</string>
+${ssl_args}
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -88,6 +107,10 @@ EOF
 }
 
 render_systemd_unit() {
+  local ssl_flags=""
+  if [[ "${USE_SSL}" -eq 1 ]]; then
+    ssl_flags=" --ssl-certfile ${SSL_CERTFILE} --ssl-keyfile ${SSL_KEYFILE}"
+  fi
   cat <<EOF
 [Unit]
 Description=Flint Sentinel Home Network Security Monitor
@@ -97,7 +120,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=${PROJECT_ROOT}
-ExecStart=${UVICORN_BIN} backend.app.main:app --host ${APP_HOST} --port ${APP_PORT}
+ExecStart=${UVICORN_BIN} backend.app.main:app --host ${APP_HOST} --port ${APP_PORT}${ssl_flags}
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=5
@@ -144,6 +167,9 @@ case "${ACTION}" in
   --apply)
     check_venv
     mkdir -p "${LOG_DIR}"
+    if [[ "${USE_SSL}" -eq 1 && ( ! -f "${SSL_CERTFILE}" || ! -f "${SSL_KEYFILE}" ) ]]; then
+      "${SCRIPT_DIR}/generate_tls_cert.sh"
+    fi
     if [[ "${OS_NAME}" == "Darwin" ]]; then
       mkdir -p "$(dirname "${LAUNCHD_PLIST}")"
       render_launchd_plist > "${LAUNCHD_PLIST}"
@@ -152,7 +178,7 @@ case "${ACTION}" in
       launchctl bootstrap "gui/${UID_NUM}" "${LAUNCHD_PLIST}"
       launchctl kickstart -k "gui/${UID_NUM}/${LAUNCHD_LABEL}" 2>/dev/null || true
       echo "Installed & started launchd service: ${LAUNCHD_LABEL}"
-      echo "URL:  http://${APP_HOST}:${APP_PORT}"
+      echo "URL:  ${SCHEME}://${APP_HOST}:${APP_PORT}"
       echo "Logs: ${LOG_DIR}/sentinel.err.log"
     elif [[ "${OS_NAME}" == "Linux" ]]; then
       mkdir -p "$(dirname "${SYSTEMD_UNIT}")"
@@ -161,7 +187,7 @@ case "${ACTION}" in
       systemctl --user enable --now "${SYSTEMD_NAME}"
       echo "Installed & started systemd user service: ${SYSTEMD_NAME}"
       echo "Tip: run 'sudo loginctl enable-linger $USER' to start at boot before login."
-      echo "URL:  http://${APP_HOST}:${APP_PORT}"
+      echo "URL:  ${SCHEME}://${APP_HOST}:${APP_PORT}"
     else
       echo "Unsupported OS: ${OS_NAME}" >&2
       exit 1

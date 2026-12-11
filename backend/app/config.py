@@ -34,6 +34,11 @@ class Settings(BaseSettings):
     auth_password: str = ""
     auth_session_hours: int = 168
 
+    # Optional HTTPS / TLS (used by scripts/run.sh and scripts/install_service.sh)
+    ssl_enabled: bool = False
+    ssl_certfile: str = "data/certs/sentinel.crt"
+    ssl_keyfile: str = "data/certs/sentinel.key"
+
     @property
     def resolved_ssh_key_path(self) -> Path:
         return Path(self.router_ssh_key_path).expanduser()

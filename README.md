@@ -35,9 +35,10 @@ A lightweight home-network security monitor, per-device DNS/URL filter controlle
    ```bash
    python3 -m venv .venv
    .venv/bin/pip install -r backend/requirements.txt
-   .venv/bin/uvicorn backend.app.main:app --host 127.0.0.1 --port 8080
+   ./scripts/run.sh
    ```
-4. Open **http://127.0.0.1:8080**.
+   *(Reads `APP_HOST`, `APP_PORT`, and optional `SSL_ENABLED=true` from `.env`, auto-generating a self-signed TLS cert via `./scripts/generate_tls_cert.sh` when SSL is enabled.)*
+4. Open **http://127.0.0.1:8080** (or **https://<HOST_LAN_IP>:8080** when `APP_HOST=0.0.0.0` and `SSL_ENABLED=true`).
 5. *(Recommended)* **Enable live syslog forwarding** from the Flint 3:
    ```bash
    ./scripts/enable_syslog.sh <HOST_LAN_IP>          # dry-run preview

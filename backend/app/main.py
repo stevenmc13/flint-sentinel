@@ -727,7 +727,7 @@ async def auth_status(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/auth/login")
-async def auth_login(body: LoginPayload, response: Response) -> dict[str, Any]:
+async def auth_login(body: LoginPayload, request: Request, response: Response) -> dict[str, Any]:
     if not state.auth.enabled:
         return {"ok": True, "auth_enabled": False, "authenticated": True}
     if not state.auth.verify_credentials(body.username, body.password):
@@ -738,6 +738,7 @@ async def auth_login(body: LoginPayload, response: Response) -> dict[str, Any]:
         key=SESSION_COOKIE_NAME,
         value=token,
         httponly=True,
+        secure=(request.url.scheme == "https"),
         samesite="lax",
         max_age=max_age,
         path="/",

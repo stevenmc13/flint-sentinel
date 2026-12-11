@@ -42,15 +42,22 @@ On stock GL.iNet Flint 3 firmware, AdGuard Home runs with `--glinet` authenticat
 - In `.env`, set `ADGUARD_USERNAME=root` and `ADGUARD_PASSWORD=<your GL.iNet web admin password>`.
 - Restart Flint Sentinel (`./scripts/install_service.sh --restart` or restart `uvicorn`).
 
-## 6. Accessing Flint Sentinel From Another Device on Your LAN
+## 6. Accessing Flint Sentinel From Another Device on Your LAN (with HTTPS)
 
-By default, Flint Sentinel binds only to `127.0.0.1:8080` (local machine only). To safely access it from your phone or another trusted computer:
+By default, Flint Sentinel binds only to `127.0.0.1:8080` (local machine only), so connections to `http://<HOST_LAN_IP>:8080` will be refused until you bind `0.0.0.0`. To safely access it over HTTPS from your phone or another trusted computer:
 
 1. In `.env`, set:
    ```env
    APP_HOST=0.0.0.0
    AUTH_USERNAME=admin
    AUTH_PASSWORD=<strong-password>
+   SSL_ENABLED=true
+   SSL_CERTFILE=data/certs/sentinel.crt
+   SSL_KEYFILE=data/certs/sentinel.key
    ```
-2. Restart Flint Sentinel (and re-run `./scripts/install_service.sh --apply` if using the background service).
-3. Restrict access on your host firewall (macOS Firewall / `ufw`) to your trusted LAN subnet only.
+2. Generate the self-signed certificate (auto-includes `localhost`, `127.0.0.1`, and your Mac's LAN IP):
+   ```bash
+   ./scripts/generate_tls_cert.sh
+   ```
+3. Launch using `./scripts/run.sh` (or `./scripts/install_service.sh --apply` for background service) and open `https://<HOST_LAN_IP>:8080` (accept the self-signed certificate warning on first visit).
+4. Session cookies automatically enable the `Secure` flag over HTTPS. If you enable macOS Firewall later, allow incoming connections for `.venv/bin/python`.
