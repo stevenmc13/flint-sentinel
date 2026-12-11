@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 import logging
 import secrets
@@ -8,14 +10,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .collectors.adguard import AdGuardClient
 from .collectors.router_ssh import RouterSSHClient
-from .collectors.syslog_server import SyslogServer
+from .collectors.syslog_server import SyslogServer, is_noisy_syslog_event
 from .config import settings
 from .db import Database, utc_now_iso
 from .detection.engine import (
@@ -31,6 +33,8 @@ from .detection.engine import (
 from .threat_intel import ThreatIntelManager
 from .geoip import GeoIPService
 from .host_guard import is_sentinel_host
+from .notifier import AlertNotifier
+from .auth import SESSION_COOKIE_NAME, SessionAuthManager
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("flint-sentinel")
@@ -43,13 +47,16 @@ class AppState:
         self.adguard = AdGuardClient()
         self.threat_intel = ThreatIntelManager(self.db)
         self.geoip = GeoIPService(self.db)
+        self.notifier = AlertNotifier(self.db)
+        self.auth = SessionAuthManager(self.db)
+        self.db.set_alert_callback(self.notifier.schedule_alert)
         self.engine = DetectionEngine(self.db, threat_intel=self.threat_intel)
         self.syslog: SyslogServer | None = None
         self.bg_tasks: list[asyncio.Task] = []
 
         self.router_status: dict[str, Any] = {"ok": False, "last_poll": None, "error": "Not polled yet"}
         self.adguard_status: dict[str, Any] = {"ok": False, "last_poll": None, "error": "Not polled yet"}
-        self.syslog_status: dict[str, Any] = {"running": False, "port": settings.syslog_port, "received": 0, "error": ""}
+        self.syslog_status: dict[str, Any] = {"running": False, "port": settings.syslog_port, "received": 0, "filtered": 0, "error": ""}
         self.router_threat_count: int = 0
         self.live_connections: list[dict[str, Any]] = []
         self.active_macs: set[str] = set()
@@ -61,6 +68,9 @@ state = AppState()
 
 async def handle_syslog_event(ev: dict[str, Any]) -> None:
     state.syslog_status["received"] += 1
+    if is_noisy_syslog_event(ev):
+        state.syslog_status["filtered"] += 1
+        return
     try:
         await state.db.insert_syslog_event(ev)
         await state.engine.process_syslog_event(ev)
@@ -241,6 +251,28 @@ async def threat_intel_refresh_loop() -> None:
             logger.warning("Scheduled threat-intel refresh error: %s", exc)
 
 
+async def db_maintenance_loop() -> None:
+    # Run an initial retention & noise cleanup 30s after startup, then every 6 hours
+    await asyncio.sleep(30)
+    while True:
+        try:
+            res = await state.db.run_retention_cleanup(purge_noise=True, vacuum=False)
+            if res["total_deleted"] > 0:
+                logger.info(
+                    "DB maintenance purged %s rows (noise=%s, syslog=%s, dns=%s, alerts=%s, vacuum=%s, reclaimed=%.1f MB)",
+                    f"{res['total_deleted']:,}",
+                    f"{res['deleted_noise']:,}",
+                    f"{res['deleted_syslog']:,}",
+                    f"{res['deleted_dns']:,}",
+                    f"{res['deleted_alerts']:,}",
+                    res["vacuumed"],
+                    res["reclaimed_bytes"] / (1024 * 1024),
+                )
+        except Exception as exc:
+            logger.warning("Scheduled DB maintenance error: %s", exc)
+        await asyncio.sleep(6 * 3600)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await state.db.connect()
@@ -259,6 +291,7 @@ async def lifespan(_: FastAPI):
         asyncio.create_task(router_poll_loop()),
         asyncio.create_task(adguard_poll_loop()),
         asyncio.create_task(threat_intel_refresh_loop()),
+        asyncio.create_task(db_maintenance_loop()),
     ]
     yield
     for task in state.bg_tasks:
@@ -274,6 +307,23 @@ app = FastAPI(
     version="0.2.0",
     lifespan=lifespan,
 )
+
+AUTH_EXEMPT_PATHS = {"/", "/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
+
+
+@app.middleware("http")
+async def enforce_optional_auth(request: Request, call_next):
+    if not state.auth.enabled:
+        return await call_next(request)
+    path = request.url.path
+    if path in AUTH_EXEMPT_PATHS or path.startswith("/static/"):
+        return await call_next(request)
+    if path.startswith("/api/"):
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        user = await state.auth.verify_token(token)
+        if not user:
+            return JSONResponse({"detail": "Authentication required"}, status_code=401)
+    return await call_next(request)
 
 
 class DeviceUpdatePayload(BaseModel):
@@ -373,6 +423,51 @@ class CustomFirewallRulePayload(BaseModel):
 
 class ToggleFirewallRulePayload(BaseModel):
     enabled: bool
+
+
+class BulkAckPayload(BaseModel):
+    severity: str = ""
+    category: str = ""
+    search: str = ""
+
+
+class MaintenanceCleanupPayload(BaseModel):
+    syslog_days: int | None = None
+    dns_days: int | None = None
+    alerts_days: int | None = None
+    purge_noise: bool = True
+    vacuum: bool = True
+    save_only: bool = False
+
+
+class NotificationConfigPayload(BaseModel):
+    enabled: bool | None = None
+    min_severity: str | None = None
+    ntfy_url: str | None = None
+    ntfy_token: str | None = None
+    clear_ntfy_token: bool = False
+    webhook_url: str | None = None
+    pushover_token: str | None = None
+    clear_pushover_token: bool = False
+    pushover_user: str | None = None
+
+
+class ScheduledCurfewPayload(BaseModel):
+    name: str
+    start_time: str
+    stop_time: str
+    weekdays: list[str]
+    src: str = "lan"
+    dest: str = "wan"
+    src_mac: str = ""
+    proto: str = "all"
+    dest_port: str = ""
+    log: bool = True
+
+
+class LoginPayload(BaseModel):
+    username: str
+    password: str
 
 
 FIREWALL_RULE_TEMPLATES: list[dict[str, Any]] = [
@@ -622,6 +717,40 @@ async def health() -> dict[str, Any]:
     }
 
 
+@app.get("/api/auth/status")
+async def auth_status(request: Request) -> dict[str, Any]:
+    if not state.auth.enabled:
+        return {"auth_enabled": False, "authenticated": True, "username": ""}
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    user = await state.auth.verify_token(token)
+    return {"auth_enabled": True, "authenticated": bool(user), "username": user or ""}
+
+
+@app.post("/api/auth/login")
+async def auth_login(body: LoginPayload, response: Response) -> dict[str, Any]:
+    if not state.auth.enabled:
+        return {"ok": True, "auth_enabled": False, "authenticated": True}
+    if not state.auth.verify_credentials(body.username, body.password):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    token = await state.auth.issue_token(body.username.strip())
+    max_age = max(1, int(settings.auth_session_hours or 168)) * 3600
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=max_age,
+        path="/",
+    )
+    return {"ok": True, "auth_enabled": True, "authenticated": True, "username": body.username.strip()}
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(response: Response) -> dict[str, Any]:
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return {"ok": True, "authenticated": False}
+
+
 @app.get("/api/overview")
 async def overview() -> dict[str, Any]:
     stats = await state.db.overview_stats()
@@ -634,13 +763,20 @@ async def overview() -> dict[str, Any]:
         _attach_device(c, by_ip, by_mac, ip_key="client_ip", mac_key="client_mac")
         for c in stats.get("top_dns_clients", [])
     ]
+    db_bytes = state.db.path.stat().st_size if state.db.path.exists() else 0
     return {
         "stats": stats,
         "router": state.router_status,
         "adguard": state.adguard_status,
         "syslog": state.syslog_status,
+        "db_bytes": db_bytes,
         "recent_alerts": alerts,
     }
+
+
+@app.get("/api/overview/trends")
+async def overview_trends(hours: int = Query(24, ge=6, le=168)) -> dict[str, Any]:
+    return await state.db.get_activity_trends(hours=hours)
 
 
 @app.post("/api/collect/now")
@@ -681,6 +817,74 @@ async def device_timeline(mac: str, limit: int = Query(80, ge=10, le=300)) -> di
     dev = timeline.get("device") or {}
     dev["is_sentinel_host"] = is_sentinel_host(mac=dev.get("mac") or "", ip=dev.get("ip") or "")
     return timeline
+
+
+@app.get("/api/devices/{mac}/timeline/export")
+async def export_device_timeline(
+    mac: str,
+    fmt: str = Query("json", alias="format"),
+    limit: int = Query(250, ge=10, le=500),
+) -> Response:
+    timeline = await state.db.get_device_timeline(mac, state.live_connections, limit=limit)
+    if timeline is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+    clean_fmt = fmt.strip().lower()
+    safe_mac = mac.lower().replace(":", "-")
+    if clean_fmt == "csv":
+        buf = io.StringIO()
+        writer = csv.DictWriter(
+            buf,
+            fieldnames=["source", "ts", "severity_or_status", "category_or_type", "detail", "src_ip", "dst_ip"],
+        )
+        writer.writeheader()
+        for a in timeline.get("recent_alerts", []):
+            writer.writerow(
+                {
+                    "source": "alert",
+                    "ts": a.get("ts", ""),
+                    "severity_or_status": a.get("severity", ""),
+                    "category_or_type": a.get("category", ""),
+                    "detail": f"{a.get('title', '')} — {a.get('details', '')}".strip(" —"),
+                    "src_ip": a.get("src_ip", ""),
+                    "dst_ip": "",
+                }
+            )
+        for d in timeline.get("recent_dns", []):
+            writer.writerow(
+                {
+                    "source": "dns",
+                    "ts": d.get("ts", ""),
+                    "severity_or_status": d.get("status", ""),
+                    "category_or_type": d.get("qtype", ""),
+                    "detail": f"{d.get('domain', '')} ({d.get('reason', '')})".strip(),
+                    "src_ip": d.get("client_ip", ""),
+                    "dst_ip": "",
+                }
+            )
+        for s in timeline.get("recent_syslog", []):
+            writer.writerow(
+                {
+                    "source": "syslog",
+                    "ts": s.get("ts", ""),
+                    "severity_or_status": s.get("severity", ""),
+                    "category_or_type": s.get("event_type", ""),
+                    "detail": s.get("message", ""),
+                    "src_ip": s.get("src_ip", ""),
+                    "dst_ip": s.get("dst_ip", ""),
+                }
+            )
+        return PlainTextResponse(
+            buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="flint-sentinel-device-{safe_mac}.csv"'},
+        )
+    if clean_fmt == "json":
+        return PlainTextResponse(
+            json.dumps(timeline, indent=2),
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="flint-sentinel-device-{safe_mac}.json"'},
+        )
+    raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
 
 
 @app.patch("/api/devices/{mac}")
@@ -731,6 +935,20 @@ async def unquarantine_device(mac: str) -> dict[str, Any]:
         return {"ok": True, "mac": mac.lower(), "quarantined": False}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/ips/blocked")
+async def ips_list_blocked() -> dict[str, Any]:
+    persisted = set(await _load_blocked_ips())
+    live = set(await state.ssh.get_blocked_ips())
+    all_ips = sorted(persisted | live)
+    return {
+        "ok": True,
+        "ips": [
+            {"ip": ip, "active_on_router": ip in live, "persisted": ip in persisted}
+            for ip in all_ips
+        ],
+    }
 
 
 @app.post("/api/ips/block-ip")
@@ -1206,6 +1424,38 @@ async def create_firewall_rule(body: CustomFirewallRulePayload) -> dict[str, Any
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+@app.post("/api/firewall/schedules")
+async def create_firewall_schedule(body: ScheduledCurfewPayload) -> dict[str, Any]:
+    if body.src_mac.strip():
+        dev = await state.db.get_device(body.src_mac.strip())
+        if is_sentinel_host(mac=body.src_mac.strip(), ip=(dev or {}).get("ip") or ""):
+            raise HTTPException(
+                status_code=400,
+                detail="Self-protection: cannot schedule an internet curfew targeting the host running Flint Sentinel.",
+            )
+    section_id = f"fs_sched_{secrets.token_hex(4)}"
+    try:
+        fw = await state.ssh.create_scheduled_curfew(
+            section_id=section_id,
+            name=body.name,
+            start_time=body.start_time,
+            stop_time=body.stop_time,
+            weekdays=body.weekdays,
+            src=body.src,
+            dest=body.dest,
+            src_mac=body.src_mac,
+            proto=body.proto,
+            dest_port=body.dest_port,
+            log=body.log,
+            enabled=True,
+        )
+        return {"ok": True, "section_id": section_id, **fw}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.patch("/api/firewall/rules/{section_id}")
 async def toggle_firewall_rule(section_id: str, body: ToggleFirewallRulePayload) -> dict[str, Any]:
     try:
@@ -1393,13 +1643,75 @@ async def list_connections(search: str = Query("")) -> dict[str, Any]:
 async def list_alerts(
     limit: int = Query(100, ge=1, le=500),
     unacked_only: bool = Query(False),
+    severity: str = Query(""),
+    category: str = Query(""),
+    search: str = Query(""),
 ) -> dict[str, Any]:
     by_ip, by_mac = await state.db.get_device_maps()
     alerts = [
         _attach_device(a, by_ip, by_mac, ip_key="src_ip", mac_key="device_mac")
-        for a in await state.db.list_alerts(limit=limit, unacked_only=unacked_only)
+        for a in await state.db.list_alerts(
+            limit=limit,
+            unacked_only=unacked_only,
+            severity=severity,
+            category=category,
+            search=search,
+        )
     ]
-    return {"alerts": alerts}
+    categories = await state.db.list_alert_categories()
+    return {"alerts": alerts, "categories": categories}
+
+
+@app.get("/api/alerts/export")
+async def export_alerts(
+    fmt: str = Query("csv", alias="format"),
+    limit: int = Query(500, ge=1, le=5000),
+    unacked_only: bool = Query(False),
+    severity: str = Query(""),
+    category: str = Query(""),
+    search: str = Query(""),
+) -> Response:
+    by_ip, by_mac = await state.db.get_device_maps()
+    alerts = [
+        _attach_device(a, by_ip, by_mac, ip_key="src_ip", mac_key="device_mac")
+        for a in await state.db.list_alerts(
+            limit=limit,
+            unacked_only=unacked_only,
+            severity=severity,
+            category=category,
+            search=search,
+        )
+    ]
+    clean_fmt = fmt.strip().lower()
+    if clean_fmt == "csv":
+        buf = io.StringIO()
+        fields = ["id", "ts", "severity", "category", "acknowledged", "device_name", "src_ip", "device_mac", "title", "details"]
+        writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        for a in alerts:
+            writer.writerow(a)
+        return PlainTextResponse(
+            buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="flint-sentinel-alerts.csv"'},
+        )
+    if clean_fmt == "json":
+        return PlainTextResponse(
+            json.dumps({"exported_at": utc_now_iso(), "count": len(alerts), "alerts": alerts}, indent=2),
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="flint-sentinel-alerts.json"'},
+        )
+    raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
+
+
+@app.post("/api/alerts/ack-bulk")
+async def ack_alerts_bulk(body: BulkAckPayload) -> dict[str, Any]:
+    count = await state.db.ack_alerts_bulk(
+        severity=body.severity,
+        category=body.category,
+        search=body.search,
+    )
+    return {"ok": True, "acknowledged": count}
 
 
 @app.post("/api/alerts/{alert_id}/ack")
@@ -1408,6 +1720,84 @@ async def ack_alert(alert_id: int) -> dict[str, Any]:
     if not ok:
         raise HTTPException(status_code=404, detail="Alert not found")
     return {"ok": True}
+
+
+@app.get("/api/notifications/config")
+async def get_notification_config() -> dict[str, Any]:
+    return await state.notifier.get_public_config()
+
+
+@app.put("/api/notifications/config")
+async def update_notification_config(body: NotificationConfigPayload) -> dict[str, Any]:
+    try:
+        cfg = await state.notifier.save_config(
+            enabled=body.enabled,
+            min_severity=body.min_severity,
+            ntfy_url=body.ntfy_url,
+            ntfy_token=body.ntfy_token,
+            clear_ntfy_token=body.clear_ntfy_token,
+            webhook_url=body.webhook_url,
+            pushover_token=body.pushover_token,
+            clear_pushover_token=body.clear_pushover_token,
+            pushover_user=body.pushover_user,
+        )
+        return {"ok": True, "config": cfg}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/notifications/test")
+async def test_notification() -> dict[str, Any]:
+    res = await state.notifier.dispatch_alert(
+        {
+            "severity": "high",
+            "category": "test",
+            "title": "Flint Sentinel test notification",
+            "details": "Your push notification channel is connected and working.",
+            "src_ip": settings.router_host,
+        },
+        force=True,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error") or "Notification delivery failed")
+    return res
+
+
+@app.get("/api/maintenance/storage")
+async def get_maintenance_storage() -> dict[str, Any]:
+    stats = await state.db.get_storage_stats()
+    return {
+        **stats,
+        "syslog_filtered_session": state.syslog_status.get("filtered", 0),
+    }
+
+
+@app.post("/api/maintenance/cleanup")
+async def run_maintenance_cleanup(body: MaintenanceCleanupPayload) -> dict[str, Any]:
+    try:
+        cfg = await state.db.set_retention_config(
+            syslog_days=body.syslog_days,
+            dns_days=body.dns_days,
+            alerts_days=body.alerts_days,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if body.save_only:
+        return {"ok": True, "retention": cfg, "storage": await state.db.get_storage_stats()}
+
+    res = await state.db.run_retention_cleanup(
+        syslog_days=cfg["syslog_days"],
+        dns_days=cfg["dns_days"],
+        alerts_days=cfg["alerts_days"],
+        purge_noise=body.purge_noise,
+        vacuum=body.vacuum,
+    )
+    return {
+        **res,
+        "retention": cfg,
+        "storage": await state.db.get_storage_stats(),
+    }
 
 
 FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend"

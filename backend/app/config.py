@@ -25,6 +25,15 @@ class Settings(BaseSettings):
     app_port: int = 8080
     database_path: str = "data/sentinel.db"
 
+    syslog_retention_days: int = 7
+    dns_retention_days: int = 14
+    alerts_retention_days: int = 30
+
+    # Optional Dashboard Login (leave auth_password empty to keep local no-login mode)
+    auth_username: str = "admin"
+    auth_password: str = ""
+    auth_session_hours: int = 168
+
     @property
     def resolved_ssh_key_path(self) -> Path:
         return Path(self.router_ssh_key_path).expanduser()

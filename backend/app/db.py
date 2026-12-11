@@ -141,6 +141,10 @@ class Database:
             raw_path = project_root / raw_path
         self.path = raw_path
         self._conn: aiosqlite.Connection | None = None
+        self._on_alert: Any = None
+
+    def set_alert_callback(self, callback: Any) -> None:
+        self._on_alert = callback
 
     async def connect(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -699,21 +703,75 @@ class Database:
                 if await cur.fetchone() is not None:
                     return None
 
+        ts = utc_now_iso()
         cur = await self.conn.execute(
             """
             INSERT INTO alerts (ts, severity, category, title, details, device_mac, src_ip, dedupe_hash)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (utc_now_iso(), severity, category, title, details, device_mac, src_ip, dedupe_hash),
+            (ts, severity, category, title, details, device_mac, src_ip, dedupe_hash),
         )
         await self.conn.commit()
-        return cur.lastrowid
+        alert_id = cur.lastrowid
+        if self._on_alert is not None and alert_id is not None:
+            try:
+                self._on_alert(
+                    {
+                        "id": alert_id,
+                        "ts": ts,
+                        "severity": severity,
+                        "category": category,
+                        "title": title,
+                        "details": details,
+                        "device_mac": device_mac,
+                        "src_ip": src_ip,
+                    }
+                )
+            except Exception:
+                pass
+        return alert_id
 
-    async def list_alerts(self, *, limit: int = 100, unacked_only: bool = False) -> list[dict[str, Any]]:
-        where = "WHERE acknowledged = 0" if unacked_only else ""
+    async def list_alerts(
+        self,
+        *,
+        limit: int = 100,
+        unacked_only: bool = False,
+        severity: str = "",
+        category: str = "",
+        search: str = "",
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if unacked_only:
+            clauses.append("acknowledged = 0")
+        if severity:
+            clauses.append("severity = ?")
+            params.append(severity.strip().lower())
+        if category:
+            clauses.append("category = ?")
+            params.append(category.strip())
+        if search:
+            like = f"%{search.strip()}%"
+            clauses.append("(title LIKE ? OR details LIKE ? OR src_ip LIKE ? OR device_mac LIKE ?)")
+            params.extend([like, like, like, like])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
         async with self.conn.execute(
             f"SELECT * FROM alerts {where} ORDER BY id DESC LIMIT ?",
-            (limit,),
+            params,
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def list_alert_categories(self) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            """
+            SELECT category,
+                   COUNT(*) AS total,
+                   SUM(CASE WHEN acknowledged = 0 THEN 1 ELSE 0 END) AS unacked
+            FROM alerts
+            GROUP BY category
+            ORDER BY unacked DESC, total DESC
+            """
         ) as cur:
             return [dict(r) for r in await cur.fetchall()]
 
@@ -721,6 +779,30 @@ class Database:
         cur = await self.conn.execute("UPDATE alerts SET acknowledged = 1 WHERE id = ?", (alert_id,))
         await self.conn.commit()
         return cur.rowcount > 0
+
+    async def ack_alerts_bulk(
+        self,
+        *,
+        severity: str = "",
+        category: str = "",
+        search: str = "",
+    ) -> int:
+        clauses: list[str] = ["acknowledged = 0"]
+        params: list[Any] = []
+        if severity:
+            clauses.append("severity = ?")
+            params.append(severity.strip().lower())
+        if category:
+            clauses.append("category = ?")
+            params.append(category.strip())
+        if search:
+            like = f"%{search.strip()}%"
+            clauses.append("(title LIKE ? OR details LIKE ? OR src_ip LIKE ? OR device_mac LIKE ?)")
+            params.extend([like, like, like, like])
+        where = " AND ".join(clauses)
+        cur = await self.conn.execute(f"UPDATE alerts SET acknowledged = 1 WHERE {where}", params)
+        await self.conn.commit()
+        return cur.rowcount or 0
 
     async def overview_stats(self) -> dict[str, Any]:
         stats: dict[str, Any] = {}
@@ -1031,3 +1113,245 @@ class Database:
                 except ValueError:
                     continue
             return out
+
+    async def get_retention_config(self) -> dict[str, int]:
+        def _parse_int(val: str | None, default: int, lo: int, hi: int) -> int:
+            try:
+                n = int(val) if val is not None else default
+                return max(lo, min(hi, n))
+            except (TypeError, ValueError):
+                return default
+
+        return {
+            "syslog_days": _parse_int(await self.get_meta("retention_syslog_days"), settings.syslog_retention_days, 1, 365),
+            "dns_days": _parse_int(await self.get_meta("retention_dns_days"), settings.dns_retention_days, 1, 365),
+            "alerts_days": _parse_int(await self.get_meta("retention_alerts_days"), settings.alerts_retention_days, 1, 365),
+        }
+
+    async def set_retention_config(
+        self,
+        *,
+        syslog_days: int | None = None,
+        dns_days: int | None = None,
+        alerts_days: int | None = None,
+    ) -> dict[str, int]:
+        if syslog_days is not None:
+            if not (1 <= syslog_days <= 365):
+                raise ValueError("syslog_days must be between 1 and 365")
+            await self.set_meta("retention_syslog_days", str(syslog_days))
+        if dns_days is not None:
+            if not (1 <= dns_days <= 365):
+                raise ValueError("dns_days must be between 1 and 365")
+            await self.set_meta("retention_dns_days", str(dns_days))
+        if alerts_days is not None:
+            if not (1 <= alerts_days <= 365):
+                raise ValueError("alerts_days must be between 1 and 365")
+            await self.set_meta("retention_alerts_days", str(alerts_days))
+        return await self.get_retention_config()
+
+    async def get_storage_stats(self) -> dict[str, Any]:
+        counts: dict[str, int] = {}
+        for tbl in ("devices", "dns_events", "syslog_events", "alerts", "ip_geo_cache"):
+            async with self.conn.execute(f"SELECT COUNT(*) FROM {tbl}") as cur:
+                row = await cur.fetchone()
+                counts[tbl] = int(row[0] if row else 0)
+
+        # Count noisy WAN ICMP health-check rows currently stored
+        async with self.conn.execute(
+            """
+            SELECT COUNT(*) FROM syslog_events
+            WHERE event_type = 'firewall'
+              AND UPPER(proto) = 'ICMP'
+              AND src_ip IN ('1.1.1.1','1.0.0.1','8.8.8.8','8.8.4.4','9.9.9.9','208.67.222.222','208.67.220.220')
+              AND message LIKE '%drop wan in%'
+              AND message NOT LIKE '%FLINT_SENTINEL_%'
+            """
+        ) as cur:
+            row = await cur.fetchone()
+            noisy_syslog = int(row[0] if row else 0)
+
+        db_bytes = self.path.stat().st_size if self.path.exists() else 0
+        wal_path = Path(f"{self.path}-wal")
+        wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
+
+        return {
+            "db_bytes": db_bytes,
+            "wal_bytes": wal_bytes,
+            "total_bytes": db_bytes + wal_bytes,
+            "counts": counts,
+            "noisy_syslog_rows": noisy_syslog,
+            "retention": await self.get_retention_config(),
+            "last_cleanup": (await self.get_meta("last_db_cleanup")) or "",
+        }
+
+    async def purge_noisy_syslog(self) -> int:
+        cur = await self.conn.execute(
+            """
+            DELETE FROM syslog_events
+            WHERE event_type = 'firewall'
+              AND UPPER(proto) = 'ICMP'
+              AND src_ip IN ('1.1.1.1','1.0.0.1','8.8.8.8','8.8.4.4','9.9.9.9','208.67.222.222','208.67.220.220')
+              AND message LIKE '%drop wan in%'
+              AND message NOT LIKE '%FLINT_SENTINEL_%'
+            """
+        )
+        await self.conn.commit()
+        return cur.rowcount or 0
+
+    async def run_retention_cleanup(
+        self,
+        *,
+        syslog_days: int | None = None,
+        dns_days: int | None = None,
+        alerts_days: int | None = None,
+        purge_noise: bool = True,
+        vacuum: bool = False,
+    ) -> dict[str, Any]:
+        cfg = await self.get_retention_config()
+        s_days = syslog_days if syslog_days is not None else cfg["syslog_days"]
+        d_days = dns_days if dns_days is not None else cfg["dns_days"]
+        a_days = alerts_days if alerts_days is not None else cfg["alerts_days"]
+
+        now = datetime.now(timezone.utc)
+        syslog_cutoff = (now - timedelta(days=s_days)).isoformat()
+        dns_cutoff = (now - timedelta(days=d_days)).isoformat()
+        alerts_cutoff = (now - timedelta(days=a_days)).isoformat()
+
+        before_bytes = self.path.stat().st_size if self.path.exists() else 0
+
+        deleted_noise = await self.purge_noisy_syslog() if purge_noise else 0
+
+        cur_s = await self.conn.execute("DELETE FROM syslog_events WHERE ts < ?", (syslog_cutoff,))
+        deleted_syslog = cur_s.rowcount or 0
+
+        cur_d = await self.conn.execute("DELETE FROM dns_events WHERE ts < ?", (dns_cutoff,))
+        deleted_dns = cur_d.rowcount or 0
+
+        cur_a = await self.conn.execute(
+            "DELETE FROM alerts WHERE acknowledged = 1 AND ts < ?",
+            (alerts_cutoff,),
+        )
+        deleted_alerts = cur_a.rowcount or 0
+
+        await self.conn.commit()
+        await self.set_meta("last_db_cleanup", utc_now_iso())
+
+        total_deleted = deleted_noise + deleted_syslog + deleted_dns + deleted_alerts
+        vacuumed = False
+        try:
+            async with self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)") as cur:
+                await cur.fetchall()
+            if vacuum or total_deleted >= 10_000:
+                await self.conn.commit()
+                await self.conn.execute("VACUUM")
+                async with self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)") as cur:
+                    await cur.fetchall()
+                vacuumed = True
+        except Exception:
+            pass
+
+        after_bytes = self.path.stat().st_size if self.path.exists() else 0
+        return {
+            "ok": True,
+            "deleted_noise": deleted_noise,
+            "deleted_syslog": deleted_syslog,
+            "deleted_dns": deleted_dns,
+            "deleted_alerts": deleted_alerts,
+            "total_deleted": total_deleted,
+            "vacuumed": vacuumed,
+            "before_bytes": before_bytes,
+            "after_bytes": after_bytes,
+            "reclaimed_bytes": max(0, before_bytes - after_bytes),
+        }
+
+    async def get_activity_trends(self, *, hours: int = 24) -> dict[str, Any]:
+        """Return continuous hourly buckets for DNS queries, blocked DNS, IPS blocks, and alerts."""
+        clean_hours = max(1, min(168, int(hours or 24)))
+        now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        start = now - timedelta(hours=clean_hours - 1)
+        since_iso = start.isoformat()
+
+        buckets: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for offset in range(clean_hours):
+            dt = start + timedelta(hours=offset)
+            key = dt.strftime("%Y-%m-%dT%H")
+            order.append(key)
+            buckets[key] = {
+                "hour": f"{key}:00:00+00:00",
+                "label": dt.strftime("%H:00") if clean_hours <= 48 else dt.strftime("%m-%d %H:00"),
+                "dns_total": 0,
+                "dns_blocked": 0,
+                "ips_blocks": 0,
+                "alerts_total": 0,
+                "alerts_high_crit": 0,
+            }
+
+        async with self.conn.execute(
+            """
+            SELECT substr(ts, 1, 13) AS hr,
+                   COUNT(*) AS total,
+                   SUM(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END) AS blocked
+            FROM dns_events
+            WHERE ts >= ?
+            GROUP BY hr
+            """,
+            (since_iso,),
+        ) as cur:
+            for row in await cur.fetchall():
+                b = buckets.get(row["hr"])
+                if b:
+                    b["dns_total"] = int(row["total"] or 0)
+                    b["dns_blocked"] = int(row["blocked"] or 0)
+
+        async with self.conn.execute(
+            """
+            SELECT substr(ts, 1, 13) AS hr,
+                   COUNT(*) AS hits
+            FROM syslog_events
+            WHERE event_type = 'firewall'
+              AND ts >= ?
+              AND (
+                message LIKE '%FLINT_SENTINEL_THREAT_%' OR
+                message LIKE '%FLINT_SENTINEL_IPBLOCK%' OR
+                message LIKE '%FLINT_SENTINEL_VPN_%' OR
+                message LIKE '%FLINT_SENTINEL_ADMIN_BLOCK%'
+              )
+            GROUP BY hr
+            """,
+            (since_iso,),
+        ) as cur:
+            for row in await cur.fetchall():
+                b = buckets.get(row["hr"])
+                if b:
+                    b["ips_blocks"] = int(row["hits"] or 0)
+
+        async with self.conn.execute(
+            """
+            SELECT substr(ts, 1, 13) AS hr,
+                   COUNT(*) AS total,
+                   SUM(CASE WHEN severity IN ('critical', 'high') THEN 1 ELSE 0 END) AS hc
+            FROM alerts
+            WHERE ts >= ?
+            GROUP BY hr
+            """,
+            (since_iso,),
+        ) as cur:
+            for row in await cur.fetchall():
+                b = buckets.get(row["hr"])
+                if b:
+                    b["alerts_total"] = int(row["total"] or 0)
+                    b["alerts_high_crit"] = int(row["hc"] or 0)
+
+        series = [buckets[k] for k in order]
+        return {
+            "hours": clean_hours,
+            "buckets": series,
+            "totals": {
+                "dns_total": sum(x["dns_total"] for x in series),
+                "dns_blocked": sum(x["dns_blocked"] for x in series),
+                "ips_blocks": sum(x["ips_blocks"] for x in series),
+                "alerts_total": sum(x["alerts_total"] for x in series),
+                "alerts_high_crit": sum(x["alerts_high_crit"] for x in series),
+            },
+        }

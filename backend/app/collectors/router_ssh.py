@@ -18,6 +18,8 @@ import asyncssh
 from ..config import settings
 
 MAC_RE = re.compile(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
+VALID_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+TIME_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$")
 
 PUBLIC_DOH_IPS = [
     "1.1.1.1",
@@ -817,12 +819,106 @@ class RouterSSHClient:
             cmds.append(f"uci set firewall.{section_id}.log_limit='15/minute'")
         return cmds
 
+    @staticmethod
+    def _validate_time_hhmm(val: str) -> str:
+        clean = (val or "").strip()
+        m = TIME_HHMM_RE.match(clean)
+        if not m:
+            raise ValueError(f"Invalid time '{val}' (use 24-hour HH:MM, e.g. 22:00)")
+        hh, mm, ss = m.group(1), m.group(2), m.group(3) or "00"
+        return f"{hh}:{mm}:{ss}"
+
+    @staticmethod
+    def _validate_weekdays(days: list[str]) -> list[str]:
+        day_map = {d.lower(): d for d in VALID_WEEKDAYS}
+        selected: list[str] = []
+        for raw in days or []:
+            canon = day_map.get((raw or "").strip().lower()[:3])
+            if canon and canon not in selected:
+                selected.append(canon)
+        if not selected:
+            raise ValueError("Select at least one day of the week")
+        return [d for d in VALID_WEEKDAYS if d in selected]
+
+    @classmethod
+    def build_scheduled_curfew_commands(
+        cls,
+        *,
+        section_id: str,
+        name: str,
+        start_time: str,
+        stop_time: str,
+        weekdays: list[str],
+        src: str = "lan",
+        dest: str = "wan",
+        src_mac: str = "",
+        proto: str = "all",
+        dest_port: str = "",
+        log: bool = True,
+        enabled: bool = True,
+    ) -> list[str]:
+        if not re.match(r"^fs_sched_[a-z0-9]{4,16}$", section_id):
+            raise ValueError(f"Invalid schedule section id: {section_id}")
+
+        clean_name = re.sub(r"[^A-Za-z0-9 _().:/-]", "", (name or "").strip())[:64]
+        if not clean_name:
+            raise ValueError("Schedule name is required")
+
+        clean_start = cls._validate_time_hhmm(start_time)
+        clean_stop = cls._validate_time_hhmm(stop_time)
+        if clean_start == clean_stop:
+            raise ValueError("Start time and end time cannot be identical")
+        clean_days = cls._validate_weekdays(weekdays)
+
+        valid_zones = {"lan", "guest", "iot"}
+        clean_src = src.strip().lower()
+        if clean_src not in valid_zones:
+            raise ValueError(f"Invalid source zone: {src}")
+
+        clean_dest = dest.strip().lower()
+        if clean_dest not in {"wan", "lan", "guest", "iot"}:
+            raise ValueError(f"Invalid destination zone: {dest}")
+
+        clean_mac = (src_mac or "").strip().lower()
+        if clean_mac and not MAC_RE.match(clean_mac):
+            raise ValueError(f"Invalid source MAC: {src_mac}")
+
+        clean_proto = proto.strip().lower()
+        if clean_proto not in ("all", "tcp udp", "tcp", "udp"):
+            raise ValueError(f"Invalid protocol: {proto}")
+        clean_ports = cls._validate_port_spec(dest_port) if clean_proto in ("tcp udp", "tcp", "udp") else ""
+        if clean_ports and clean_proto == "all":
+            clean_proto = "tcp udp"
+
+        cmds = [
+            f"uci -q delete firewall.{section_id} || true",
+            f"uci set firewall.{section_id}='rule'",
+            f"uci set firewall.{section_id}.name='FS Curfew: {clean_name}'",
+            f"uci set firewall.{section_id}.src='{clean_src}'",
+            f"uci set firewall.{section_id}.dest='{clean_dest}'",
+            f"uci set firewall.{section_id}.proto='{clean_proto}'",
+            f"uci set firewall.{section_id}.target='REJECT'",
+            f"uci set firewall.{section_id}.start_time='{clean_start}'",
+            f"uci set firewall.{section_id}.stop_time='{clean_stop}'",
+            f"uci set firewall.{section_id}.weekdays='{' '.join(clean_days)}'",
+            f"uci set firewall.{section_id}.utc_time='0'",
+            f"uci set firewall.{section_id}.enabled='{'1' if enabled else '0'}'",
+        ]
+        if clean_mac:
+            cmds.append(f"uci set firewall.{section_id}.src_mac='{clean_mac}'")
+        if clean_ports:
+            cmds.append(f"uci set firewall.{section_id}.dest_port='{clean_ports}'")
+        if log:
+            cmds.append(f"uci set firewall.{section_id}.log='1'")
+            cmds.append(f"uci set firewall.{section_id}.log_limit='10/minute'")
+        return cmds
+
     async def get_firewall_overview(self) -> dict[str, Any]:
-        """Read OpenWrt fw4 zones, Flint-Sentinel custom rules (fs_rule_*), and system rules."""
+        """Read OpenWrt fw4 zones, custom rules (fs_rule_*), curfews (fs_sched_*), and system rules."""
         try:
             raw = await self.run("uci show firewall 2>/dev/null || true", timeout=12)
         except Exception as exc:
-            return {"ok": False, "error": str(exc), "zones": [], "custom_rules": [], "system_rules": []}
+            return {"ok": False, "error": str(exc), "zones": [], "custom_rules": [], "scheduled_rules": [], "system_rules": []}
 
         sections: dict[str, dict[str, Any]] = {}
         order: list[str] = []
@@ -847,6 +943,7 @@ class RouterSSHClient:
 
         zones: list[dict[str, Any]] = []
         custom_rules: list[dict[str, Any]] = []
+        scheduled_rules: list[dict[str, Any]] = []
         system_rules: list[dict[str, Any]] = []
 
         for sec in order:
@@ -877,10 +974,15 @@ class RouterSSHClient:
                     "dest_port": s.get("dest_port", s.get("src_dport", "")),
                     "proto": s.get("proto", "all"),
                     "target": s.get("target", ""),
+                    "start_time": s.get("start_time", ""),
+                    "stop_time": s.get("stop_time", ""),
+                    "weekdays": s.get("weekdays", ""),
                     "log": s.get("log", "0") == "1",
                     "enabled": s.get("enabled", "1") != "0",
                 }
-                if sec.startswith("fs_rule_"):
+                if sec.startswith("fs_sched_"):
+                    scheduled_rules.append(rule_obj)
+                elif sec.startswith("fs_rule_"):
                     custom_rules.append(rule_obj)
                 else:
                     system_rules.append(rule_obj)
@@ -889,8 +991,21 @@ class RouterSSHClient:
             "ok": True,
             "zones": zones,
             "custom_rules": custom_rules,
+            "scheduled_rules": scheduled_rules,
             "system_rules": system_rules,
         }
+
+    async def create_scheduled_curfew(self, **kwargs: Any) -> dict[str, Any]:
+        cmds = self.build_scheduled_curfew_commands(**kwargs)
+        script = (
+            "set -e; "
+            + "; ".join(cmds)
+            + "; if fw4 check >/dev/null 2>&1; then "
+            + "uci commit firewall; /etc/init.d/firewall reload; "
+            + "else uci revert firewall; echo 'fw4 validation failed, reverted schedule' >&2; exit 1; fi"
+        )
+        await self.run(script, timeout=20)
+        return await self.get_firewall_overview()
 
     async def create_custom_firewall_rule(self, **kwargs: Any) -> dict[str, Any]:
         cmds = self.build_custom_firewall_rule_commands(**kwargs)
@@ -905,8 +1020,8 @@ class RouterSSHClient:
         return await self.get_firewall_overview()
 
     async def toggle_custom_firewall_rule(self, section_id: str, enabled: bool) -> dict[str, Any]:
-        if not re.match(r"^fs_rule_[a-z0-9]{4,16}$", section_id):
-            raise ValueError("Only Flint-Sentinel custom rules (fs_rule_*) can be toggled here")
+        if not re.match(r"^fs_(?:rule|sched)_[a-z0-9]{4,16}$", section_id):
+            raise ValueError("Only Flint-Sentinel managed rules (fs_rule_* / fs_sched_*) can be toggled here")
         val = "1" if enabled else "0"
         script = (
             f"set -e; uci set firewall.{section_id}.enabled='{val}'; "
@@ -917,8 +1032,8 @@ class RouterSSHClient:
         return await self.get_firewall_overview()
 
     async def delete_custom_firewall_rule(self, section_id: str) -> dict[str, Any]:
-        if not re.match(r"^fs_rule_[a-z0-9]{4,16}$", section_id):
-            raise ValueError("Only Flint-Sentinel custom rules (fs_rule_*) can be deleted here")
+        if not re.match(r"^fs_(?:rule|sched)_[a-z0-9]{4,16}$", section_id):
+            raise ValueError("Only Flint-Sentinel managed rules (fs_rule_* / fs_sched_*) can be deleted here")
         script = (
             f"set -e; uci -q delete firewall.{section_id} || true; "
             "if fw4 check >/dev/null 2>&1; then uci commit firewall; /etc/init.d/firewall reload; "
@@ -954,6 +1069,13 @@ class RouterSSHClient:
         await self.run(
             f"nft delete element inet flint_sentinel blocked_ips '{{ {ip.strip()} }}' 2>/dev/null || true"
         )
+
+    async def get_blocked_ips(self) -> list[str]:
+        try:
+            raw = await self.run("nft list set inet flint_sentinel blocked_ips 2>/dev/null || true", timeout=10)
+        except Exception:
+            return []
+        return sorted(set(re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?\b", raw)))
 
     # ===== ANTI-BYPASS DNS RULES (NATIVE OPENWRT FW4 UCI) =====
 

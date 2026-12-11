@@ -32,6 +32,30 @@ SEVERITY_MAP = {
     7: "debug",
 }
 
+HEALTHCHECK_DNS_IPS = {
+    "1.1.1.1",
+    "1.0.0.1",
+    "8.8.8.8",
+    "8.8.4.4",
+    "9.9.9.9",
+    "208.67.222.222",
+    "208.67.220.220",
+}
+
+
+def is_noisy_syslog_event(ev: dict[str, Any]) -> bool:
+    """Return True for repetitive non-actionable router WAN ICMP health-check drops."""
+    if ev.get("event_type") != "firewall":
+        return False
+    if (ev.get("proto") or "").upper() != "ICMP":
+        return False
+    if (ev.get("src_ip") or "").strip() not in HEALTHCHECK_DNS_IPS:
+        return False
+    msg = ev.get("message") or ""
+    if "FLINT_SENTINEL_" in msg:
+        return False
+    return "drop wan in" in msg.lower()
+
 
 def parse_syslog_packet(raw: str, sender_ip: str = "") -> dict[str, Any]:
     raw = raw.strip()

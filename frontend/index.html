@@ -31,7 +31,9 @@
         <div class="status-row"><span>Router SSH</span><span id="st-router" class="pill muted">...</span></div>
         <div class="status-row"><span>AdGuard Home</span><span id="st-adguard" class="pill muted">...</span></div>
         <div class="status-row"><span>Syslog UDP</span><span id="st-syslog" class="pill muted">...</span></div>
+        <div class="status-row"><span>Database</span><span id="st-db" class="pill muted">...</span></div>
         <button id="btn-refresh" class="btn-secondary full">Poll Now</button>
+        <button id="btn-logout" class="btn-secondary full hidden">Sign Out</button>
       </div>
     </aside>
 
@@ -69,11 +71,69 @@
           </div>
         </div>
 
+        <div class="card" style="margin-bottom: 1rem;">
+          <div class="card-header">
+            <div>
+              <h3>Activity Trends</h3>
+              <span class="muted-text small">Hourly DNS queries vs. blocked DNS and router IPS blocks vs. security alerts.</span>
+            </div>
+            <div class="filters">
+              <select id="trends-hours-select">
+                <option value="6">Last 6 Hours</option>
+                <option value="24" selected>Last 24 Hours</option>
+                <option value="72">Last 3 Days</option>
+                <option value="168">Last 7 Days</option>
+              </select>
+            </div>
+          </div>
+          <div class="trends-grid">
+            <div class="trend-panel">
+              <div class="trend-panel-head">
+                <strong>DNS Queries vs. Blocked</strong>
+                <span id="trend-dns-meta" class="muted-text small"></span>
+              </div>
+              <div id="trend-dns-chart" class="trend-svg-wrap"></div>
+            </div>
+            <div class="trend-panel">
+              <div class="trend-panel-head">
+                <strong>IPS Blocks &amp; Alerts</strong>
+                <span id="trend-ips-meta" class="muted-text small"></span>
+              </div>
+              <div id="trend-ips-chart" class="trend-svg-wrap"></div>
+            </div>
+          </div>
+        </div>
+
         <div class="two-col">
           <div class="card">
             <div class="card-header">
-              <h3>Unacknowledged Alerts</h3>
-              <span class="muted-text small">Auto-refreshes every 10s</span>
+              <div>
+                <h3>Security Alerts</h3>
+                <span class="muted-text small">Auto-refreshes every 10s</span>
+              </div>
+              <div class="filters">
+                <button type="button" id="alerts-export-csv-btn" class="btn-secondary" title="Export matching alerts as CSV">CSV</button>
+                <button type="button" id="alerts-export-json-btn" class="btn-secondary" title="Export matching alerts as JSON">JSON</button>
+                <button type="button" id="alerts-ack-low-btn" class="btn-secondary" title="Acknowledge all unacknowledged low-severity alerts">Ack All Low</button>
+                <button type="button" id="alerts-ack-matching-btn" class="btn-danger" title="Acknowledge all unacknowledged alerts matching the current filters">Ack Matching</button>
+              </div>
+            </div>
+            <div class="filters" style="margin-bottom: 0.75rem;">
+              <select id="alerts-status-filter">
+                <option value="unacked">Unacknowledged</option>
+                <option value="all">All (incl. Acked)</option>
+              </select>
+              <select id="alerts-sev-filter">
+                <option value="">All severities</option>
+                <option value="critical">Critical</option>
+                <option value="high">High</option>
+                <option value="medium">Medium</option>
+                <option value="low">Low</option>
+              </select>
+              <select id="alerts-cat-filter">
+                <option value="">All categories</option>
+              </select>
+              <input id="alerts-search" type="text" placeholder="Search alerts, IP..." style="flex:1; min-width:140px;" />
             </div>
             <div id="alerts-list" class="stack"></div>
           </div>
@@ -87,6 +147,59 @@
             </div>
             <div id="top-clients" class="stack"></div>
           </div>
+        </div>
+
+        <div class="card" style="margin-top: 1rem;">
+          <details id="notify-details">
+            <summary style="cursor:pointer; display:flex; justify-content:space-between; align-items:center; gap:0.75rem; font-weight:600;">
+              <span>Alert Push Notifications (ntfy / Discord / Slack / Pushover / Webhook)</span>
+              <span id="notify-status-pill" class="pill muted">Off</span>
+            </summary>
+            <form id="notify-config-form" class="profile-form" style="margin-top:0.85rem;">
+              <div class="form-grid">
+                <label class="checkbox-label" style="flex-direction:row; align-items:center;">
+                  <input id="notify-enabled" type="checkbox" />
+                  <span>Enable push notifications for new alerts</span>
+                </label>
+                <label>
+                  <span>Minimum Severity</span>
+                  <select id="notify-min-sev">
+                    <option value="critical">Critical only</option>
+                    <option value="high" selected>High &amp; Critical (Recommended)</option>
+                    <option value="medium">Medium, High &amp; Critical</option>
+                    <option value="low">All Alerts (incl. Low)</option>
+                  </select>
+                </label>
+                <label>
+                  <span>ntfy Topic URL (Optional)</span>
+                  <input id="notify-ntfy-url" type="text" placeholder="e.g. https://ntfy.sh/my-flint-sentinel-alerts" />
+                </label>
+                <label>
+                  <span>ntfy Bearer Token (Optional)</span>
+                  <input id="notify-ntfy-token" type="password" placeholder="Leave blank to keep existing" />
+                </label>
+                <label>
+                  <span>Discord / Slack / Generic Webhook URL (Optional)</span>
+                  <input id="notify-webhook-url" type="text" placeholder="https://discord.com/api/webhooks/... or https://hooks.slack.com/..." />
+                </label>
+                <label>
+                  <span>Pushover User Key (Optional)</span>
+                  <input id="notify-pushover-user" type="text" placeholder="Pushover user key" />
+                </label>
+                <label>
+                  <span>Pushover App Token (Optional)</span>
+                  <input id="notify-pushover-token" type="password" placeholder="Leave blank to keep existing" />
+                </label>
+              </div>
+              <div class="profile-actions">
+                <span id="notify-meta" class="muted-text small">Configure any channel above, save, then click Send Test.</span>
+                <div style="display:flex; gap:0.5rem;">
+                  <button type="submit" class="btn-ok">Save Settings</button>
+                  <button type="button" id="notify-test-btn" class="btn-secondary">Send Test</button>
+                </div>
+              </div>
+            </form>
+          </details>
         </div>
       </section>
 
@@ -275,6 +388,84 @@
         <div class="card" style="margin-bottom: 1rem;">
           <div class="card-header">
             <div>
+              <h3>Scheduled Internet Curfews (OpenWrt fw4)</h3>
+              <span class="muted-text small">Native reboot-persistent router schedules (<code>fs_sched_*</code>) that automatically pause internet access during bedtime or study windows—even if this Mac is asleep.</span>
+            </div>
+            <div class="filters">
+              <button type="button" class="btn-secondary" onclick="applyCurfewPreset('school')">+ School Nights (22:00–07:00)</button>
+              <button type="button" class="btn-secondary" onclick="applyCurfewPreset('weekend')">+ Weekend Late (23:30–08:00)</button>
+            </div>
+          </div>
+
+          <form id="fwr-sched-form" class="profile-form" style="margin-bottom: 0.9rem;">
+            <div class="form-grid">
+              <label>
+                <span>Curfew Name</span>
+                <input id="sched-name" type="text" placeholder="e.g. Kids Bedtime Curfew" required />
+              </label>
+              <label>
+                <span>Target Device</span>
+                <select id="sched-device">
+                  <option value="">Entire source zone (all devices)</option>
+                </select>
+              </label>
+              <label>
+                <span>Start Time (24h Router Local Time)</span>
+                <input id="sched-start" type="time" value="22:00" required />
+              </label>
+              <label>
+                <span>End Time (24h Router Local Time)</span>
+                <input id="sched-stop" type="time" value="07:00" required />
+              </label>
+              <label>
+                <span>Source Zone</span>
+                <select id="sched-src">
+                  <option value="lan">LAN (lan)</option>
+                  <option value="guest">Guest (guest)</option>
+                  <option value="iot">IoT (iot)</option>
+                </select>
+              </label>
+              <label>
+                <span>Destination Port(s) (Leave blank to block all internet)</span>
+                <input id="sched-ports" type="text" placeholder="Optional — blank = full internet pause" />
+              </label>
+            </div>
+            <div class="filters" style="gap:0.75rem;">
+              <span class="muted-text small">Days:</span>
+              <label class="checkbox-label"><input type="checkbox" class="sched-day" value="Mon" checked /> Mon</label>
+              <label class="checkbox-label"><input type="checkbox" class="sched-day" value="Tue" checked /> Tue</label>
+              <label class="checkbox-label"><input type="checkbox" class="sched-day" value="Wed" checked /> Wed</label>
+              <label class="checkbox-label"><input type="checkbox" class="sched-day" value="Thu" checked /> Thu</label>
+              <label class="checkbox-label"><input type="checkbox" class="sched-day" value="Fri" /> Fri</label>
+              <label class="checkbox-label"><input type="checkbox" class="sched-day" value="Sat" /> Sat</label>
+              <label class="checkbox-label"><input type="checkbox" class="sched-day" value="Sun" checked /> Sun</label>
+            </div>
+            <div class="profile-actions">
+              <label class="checkbox-label"><input id="sched-log" type="checkbox" checked /> Log blocked curfew attempts to Syslog</label>
+              <button type="submit" class="btn-ok">Add Curfew Schedule to Flint 3</button>
+            </div>
+          </form>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Status</th>
+                  <th>Curfew Name</th>
+                  <th>Target</th>
+                  <th>Window</th>
+                  <th>Days</th>
+                  <th>Manage</th>
+                </tr>
+              </thead>
+              <tbody id="fwr-sched-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom: 1rem;">
+          <div class="card-header">
+            <div>
               <h3>Flint Sentinel Managed Firewall Rules</h3>
               <span class="muted-text small">Custom <code>fs_rule_*</code> rules enforced on your Flint 3. Toggle or delete anytime.</span>
             </div>
@@ -426,8 +617,10 @@
               <button type="submit" class="btn-danger">Block IP</button>
             </form>
             <p class="muted-text small" style="margin-top: 0.75rem;">
-              Blocks inbound and outbound packets matching the IPv4 address or CIDR in the isolated <code>inet flint_sentinel</code> table.
+              Blocks inbound and outbound packets matching the IPv4 address or CIDR in the isolated <code>inet flint_sentinel</code> table (auto-restored after router reboot).
             </p>
+            <h4 style="margin-top: 1rem;">Active Blocked IPs</h4>
+            <div id="blocked-ips-list" class="tag-list"></div>
           </div>
         </div>
 
@@ -624,6 +817,25 @@
 
       <!-- SYSLOG TAB -->
       <section id="tab-syslog" class="tab-panel">
+        <div class="card" style="margin-bottom: 1rem;">
+          <div class="card-header">
+            <div>
+              <h3>Database Storage &amp; Auto-Retention</h3>
+              <span class="muted-text small">Router WAN ICMP health-check ping replies are filtered automatically before storage; retention runs every 6 hours.</span>
+            </div>
+            <div class="filters">
+              <button type="button" id="db-cleanup-btn" class="btn-ok">Purge Noise &amp; Vacuum Now</button>
+            </div>
+          </div>
+          <div id="db-storage-meta" class="ruleset-meta" style="margin-bottom: 0.75rem;">Loading storage stats...</div>
+          <form id="db-retention-form" class="filters">
+            <label class="checkbox-label">Syslog days: <input id="ret-syslog-days" type="number" min="1" max="365" value="7" style="width:72px;" /></label>
+            <label class="checkbox-label">DNS days: <input id="ret-dns-days" type="number" min="1" max="365" value="14" style="width:72px;" /></label>
+            <label class="checkbox-label">Acked Alerts days: <input id="ret-alerts-days" type="number" min="1" max="365" value="30" style="width:72px;" /></label>
+            <button type="submit" class="btn-secondary">Save Retention</button>
+          </form>
+        </div>
+
         <div class="card">
           <div class="card-header">
             <h3>Router Syslog Stream</h3>
@@ -667,7 +879,11 @@
         <h3 id="drawer-title">Device Inspector</h3>
         <p id="drawer-subtitle" class="muted-text small"></p>
       </div>
-      <button class="btn-secondary" onclick="closeDeviceDrawer()">Close</button>
+      <div style="display:flex; gap:0.4rem;">
+        <button type="button" class="btn-secondary" onclick="exportActiveDeviceTimeline('csv')">Export CSV</button>
+        <button type="button" class="btn-secondary" onclick="exportActiveDeviceTimeline('json')">JSON</button>
+        <button class="btn-secondary" onclick="closeDeviceDrawer()">Close</button>
+      </div>
     </div>
 
     <div class="drawer-body">
@@ -793,6 +1009,31 @@
       </div>
     </div>
   </aside>
+
+  <!-- OPTIONAL DASHBOARD LOGIN OVERLAY -->
+  <div id="login-overlay" class="login-overlay hidden">
+    <div class="login-card">
+      <div class="brand" style="margin-bottom: 1rem;">
+        <div class="brand-badge">FS</div>
+        <div>
+          <h1>Flint Sentinel</h1>
+          <p>Sign in to continue</p>
+        </div>
+      </div>
+      <form id="login-form" class="profile-form">
+        <label>
+          <span>Username</span>
+          <input id="login-username" type="text" value="admin" autocomplete="username" required />
+        </label>
+        <label>
+          <span>Password</span>
+          <input id="login-password" type="password" autocomplete="current-password" required />
+        </label>
+        <div id="login-error" class="muted-text small hidden" style="color:#fca5a5;"></div>
+        <button type="submit" class="btn-ok full">Sign In</button>
+      </form>
+    </div>
+  </div>
 
   <script src="/static/attack-map.js"></script>
   <script src="/static/app.js"></script>

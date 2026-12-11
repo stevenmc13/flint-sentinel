@@ -386,11 +386,62 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0
   .mode-grid { grid-template-columns: 1fr; }
 }
 
-input[type="text"], select {
+input[type="text"], input[type="number"], input[type="password"], input[type="time"], select {
   background: var(--panel-alt); color: var(--text); border: 1px solid var(--border);
   border-radius: 7px; padding: 0.48rem 0.7rem; font-size: 0.86rem; outline: none;
 }
-input[type="text"]:focus, select:focus { border-color: var(--accent); }
+input[type="text"]:focus, input[type="number"]:focus, input[type="password"]:focus, input[type="time"]:focus, select:focus { border-color: var(--accent); }
+
+.login-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(6, 10, 19, 0.92);
+  backdrop-filter: blur(6px);
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+}
+.login-card {
+  width: min(380px, 95vw);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 1.4rem;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+}
+
+.trends-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.9rem;
+}
+.trend-panel {
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.7rem 0.85rem;
+}
+.trend-panel-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.45rem;
+  font-size: 0.83rem;
+}
+.trend-svg-wrap {
+  width: 100%;
+  height: 112px;
+}
+.trend-svg-wrap svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+@media (max-width: 1024px) {
+  .trends-grid { grid-template-columns: 1fr; }
+}
 
 button {
   border-radius: 7px; border: 1px solid var(--border); padding: 0.45rem 0.8rem;

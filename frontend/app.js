@@ -28,6 +28,18 @@ function esc(str) {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+function escJsAttr(str) {
+  return String(str ?? "")
+    .replaceAll("\\", "\\\\")
+    .replaceAll("'", "\\'")
+    .replaceAll("\n", " ")
+    .replaceAll("\r", " ")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
 }
 window.esc = esc;
@@ -61,11 +73,38 @@ function showToast(msg) {
   window._toastTimer = setTimeout(() => el.classList.add("hidden"), 3500);
 }
 
+let authRequiredLocked = false;
+
+function showLoginOverlay(msg = "") {
+  authRequiredLocked = true;
+  const ov = document.getElementById("login-overlay");
+  if (ov) ov.classList.remove("hidden");
+  const errEl = document.getElementById("login-error");
+  if (errEl) {
+    if (msg) {
+      errEl.textContent = msg;
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.classList.add("hidden");
+    }
+  }
+}
+
+function hideLoginOverlay() {
+  authRequiredLocked = false;
+  const ov = document.getElementById("login-overlay");
+  if (ov) ov.classList.add("hidden");
+}
+
 async function api(path, options = {}) {
   const res = await fetch(path, {
     headers: { "Content-Type": "application/json" },
     ...options,
   });
+  if (res.status === 401 && !path.startsWith("/api/auth/")) {
+    showLoginOverlay("Session expired — please sign in.");
+    throw new Error("Authentication required");
+  }
   if (!res.ok) {
     let detail = res.statusText;
     try {
@@ -84,42 +123,227 @@ function setPill(id, ok, okText, failText, tooltip = "") {
   el.title = ok ? "" : (tooltip || "");
 }
 
+function fmtBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+async function loadAlertsList() {
+  const statusVal = (document.getElementById("alerts-status-filter") || {}).value || "unacked";
+  const sev = (document.getElementById("alerts-sev-filter") || {}).value || "";
+  const catSel = document.getElementById("alerts-cat-filter");
+  const cat = catSel ? catSel.value : "";
+  const search = (document.getElementById("alerts-search") || {}).value?.trim() || "";
+  const unackedOnly = statusVal !== "all";
+
+  const params = new URLSearchParams({
+    limit: "80",
+    unacked_only: String(unackedOnly),
+    severity: sev,
+    category: cat,
+    search,
+  });
+  const res = await api(`/api/alerts?${params.toString()}`);
+
+  if (catSel && Array.isArray(res.categories)) {
+    const prev = catSel.value;
+    catSel.innerHTML =
+      `<option value="">All categories</option>` +
+      res.categories.map(c => `<option value="${esc(c.category)}">${esc(c.category)} (${c.unacked} open)</option>`).join("");
+    if (res.categories.some(c => c.category === prev)) {
+      catSel.value = prev;
+    }
+  }
+
+  const alertsBox = document.getElementById("alerts-list");
+  const list = res.alerts || [];
+  if (!list.length) {
+    alertsBox.innerHTML = `<p class="muted-text">${unackedOnly ? "No unacknowledged alerts matching these filters." : "No alerts matching these filters."}</p>`;
+    return;
+  }
+  alertsBox.innerHTML = list.map(a => {
+    const devBtn = a.resolved_mac
+      ? ` · <button class="device-link" onclick="openDeviceDrawer('${esc(a.resolved_mac)}')">${esc(a.device_name || a.src_ip)}</button>`
+      : (a.src_ip ? ` · <code>${esc(a.src_ip)}</code>` : "");
+    const ackControl = a.acknowledged
+      ? `<span class="pill muted">Acked</span>`
+      : `<button class="btn-secondary" onclick="ackAlert(${a.id})">Ack</button>`;
+    return `
+      <div class="alert-item ${esc(a.severity)}">
+        <div>
+          <strong>${esc(a.title)}</strong>
+          <div class="alert-meta">${esc(a.details)}</div>
+          <div class="alert-meta">${esc(a.severity)} · ${esc(a.category)} · ${fmtTime(a.ts)}${devBtn}</div>
+        </div>
+        ${ackControl}
+      </div>
+    `;
+  }).join("");
+}
+
+let notifyConfigLoaded = false;
+
+async function loadNotificationConfig(forceInputs = false) {
+  const pill = document.getElementById("notify-status-pill");
+  const meta = document.getElementById("notify-meta");
+  if (!pill) return;
+  try {
+    const cfg = await api("/api/notifications/config");
+    const chans = cfg.configured_channels || [];
+    if (cfg.enabled && chans.length) {
+      pill.textContent = `On · ${chans.join(", ")} (${cfg.min_severity}+)`;
+      pill.className = "pill ok";
+    } else if (chans.length) {
+      pill.textContent = `Paused · ${chans.join(", ")}`;
+      pill.className = "pill warn";
+    } else {
+      pill.textContent = "Off";
+      pill.className = "pill muted";
+    }
+
+    if (meta) {
+      if (cfg.last_error) {
+        meta.textContent = `Last error: ${cfg.last_error}`;
+      } else if (cfg.last_sent) {
+        meta.textContent = `Last notification sent at ${fmtTime(cfg.last_sent)}`;
+      } else {
+        meta.textContent = chans.length
+          ? `Configured channel(s): ${chans.join(", ")}. Click Send Test to verify delivery.`
+          : "Configure any channel above (ntfy, Discord, Slack, Pushover, or Webhook), save, then click Send Test.";
+      }
+    }
+
+    if (!notifyConfigLoaded || forceInputs) {
+      document.getElementById("notify-enabled").checked = Boolean(cfg.enabled);
+      document.getElementById("notify-min-sev").value = cfg.min_severity || "high";
+      document.getElementById("notify-ntfy-url").value = cfg.ntfy_url || "";
+      document.getElementById("notify-ntfy-token").value = "";
+      document.getElementById("notify-ntfy-token").placeholder = cfg.has_ntfy_token ? "Token saved (leave blank to keep)" : "Optional Bearer token";
+      document.getElementById("notify-webhook-url").value = cfg.webhook_url || "";
+      document.getElementById("notify-pushover-user").value = cfg.pushover_user || "";
+      document.getElementById("notify-pushover-token").value = "";
+      document.getElementById("notify-pushover-token").placeholder = cfg.has_pushover_token ? "Token saved (leave blank to keep)" : "Optional Pushover app token";
+      notifyConfigLoaded = true;
+    }
+  } catch {
+    // Non-fatal if overview loads before endpoint
+  }
+}
+
+function renderDualBarSvg(buckets, primaryKey, secondaryKey, primaryColor, secondaryColor, primaryLabel, secondaryLabel) {
+  if (!buckets || !buckets.length) {
+    return `<p class="muted-text small">No activity recorded yet.</p>`;
+  }
+  const W = 440;
+  const H = 108;
+  const padL = 6;
+  const padR = 6;
+  const padT = 8;
+  const padB = 18;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const maxVal = Math.max(1, ...buckets.map(b => Math.max(b[primaryKey] || 0, b[secondaryKey] || 0)));
+  const step = plotW / buckets.length;
+  const barW = Math.max(2, Math.min(14, step * 0.68));
+
+  const rects = buckets.map((b, i) => {
+    const v1 = b[primaryKey] || 0;
+    const v2 = b[secondaryKey] || 0;
+    const x = padL + i * step + (step - barW) / 2;
+    const h1 = Math.round((v1 / maxVal) * plotH);
+    const h2 = Math.round((v2 / maxVal) * plotH);
+    const y1 = padT + plotH - h1;
+    const y2 = padT + plotH - h2;
+    const tip = `${b.label} UTC · ${primaryLabel}: ${v1.toLocaleString()} · ${secondaryLabel}: ${v2.toLocaleString()}`;
+    return `
+      <g>
+        <title>${esc(tip)}</title>
+        <rect x="${x.toFixed(1)}" y="${y1}" width="${barW.toFixed(1)}" height="${Math.max(1, h1)}" rx="1.5" fill="${primaryColor}" opacity="0.62" />
+        ${v2 > 0 ? `<rect x="${x.toFixed(1)}" y="${y2}" width="${barW.toFixed(1)}" height="${Math.max(2, h2)}" rx="1.5" fill="${secondaryColor}" opacity="0.95" />` : ""}
+      </g>
+    `;
+  }).join("");
+
+  const labelStep = Math.max(1, Math.floor(buckets.length / 5));
+  const xLabels = buckets
+    .map((b, i) => (i === 0 || i === buckets.length - 1 || i % labelStep === 0
+      ? `<text x="${(padL + i * step + step / 2).toFixed(1)}" y="${H - 4}" text-anchor="middle" fill="#8ea0bd" font-size="9">${esc(b.label)}</text>`
+      : ""))
+    .join("");
+
+  return `
+    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+      <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#24324d" stroke-width="1" />
+      <line x1="${padL}" y1="${padT + plotH / 2}" x2="${W - padR}" y2="${padT + plotH / 2}" stroke="#24324d" stroke-width="0.6" stroke-dasharray="3 3" />
+      ${rects}
+      ${xLabels}
+    </svg>
+  `;
+}
+
+let lastTrendsFetchMs = 0;
+
+async function loadActivityTrends(force = false) {
+  const now = Date.now();
+  if (!force && lastTrendsFetchMs && now - lastTrendsFetchMs < 25000) return;
+  const sel = document.getElementById("trends-hours-select");
+  const hours = sel ? sel.value : "24";
+  try {
+    const data = await api(`/api/overview/trends?hours=${encodeURIComponent(hours)}`);
+    lastTrendsFetchMs = Date.now();
+    const t = data.totals || {};
+    const dnsMeta = document.getElementById("trend-dns-meta");
+    const ipsMeta = document.getElementById("trend-ips-meta");
+    if (dnsMeta) dnsMeta.textContent = `${(t.dns_total || 0).toLocaleString()} total · ${(t.dns_blocked || 0).toLocaleString()} blocked`;
+    if (ipsMeta) ipsMeta.textContent = `${(t.ips_blocks || 0).toLocaleString()} IPS blocks · ${(t.alerts_total || 0).toLocaleString()} alerts`;
+
+    const dnsChart = document.getElementById("trend-dns-chart");
+    const ipsChart = document.getElementById("trend-ips-chart");
+    if (dnsChart) {
+      dnsChart.innerHTML = renderDualBarSvg(data.buckets, "dns_total", "dns_blocked", "#38bdf8", "#ef4444", "DNS Queries", "Blocked DNS");
+    }
+    if (ipsChart) {
+      ipsChart.innerHTML = renderDualBarSvg(data.buckets, "ips_blocks", "alerts_total", "#f59e0b", "#ef4444", "IPS Blocks", "Alerts");
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+window.exportActiveDeviceTimeline = (fmt) => {
+  if (!activeDrawerMac) return;
+  window.location.href = `/api/devices/${encodeURIComponent(activeDrawerMac)}/timeline/export?format=${encodeURIComponent(fmt)}`;
+};
+
 async function loadOverview() {
   const data = await api("/api/overview");
   const s = data.stats;
 
-  document.getElementById("kpi-alerts").textContent = s.unacked_alerts;
-  document.getElementById("kpi-critical").textContent = `${s.critical_alerts} high/critical`;
+  document.getElementById("kpi-alerts").textContent = (s.unacked_alerts || 0).toLocaleString();
+  document.getElementById("kpi-critical").textContent = `${(s.critical_alerts || 0).toLocaleString()} high/critical`;
   document.getElementById("kpi-devices").textContent = s.total_devices;
   document.getElementById("kpi-unknown").textContent = `${s.watchlist_devices || 0} watchlist · ${s.unknown_devices} unknown · ${s.quarantined_devices} quarantined`;
-  document.getElementById("kpi-dns").textContent = s.total_dns_events;
-  document.getElementById("kpi-dns-blocked").textContent = `${s.blocked_dns_events} blocked`;
-  document.getElementById("kpi-syslog").textContent = s.total_syslog_events;
-  document.getElementById("kpi-syslog-port").textContent = `UDP ${data.syslog.port}`;
+  document.getElementById("kpi-dns").textContent = (s.total_dns_events || 0).toLocaleString();
+  document.getElementById("kpi-dns-blocked").textContent = `${(s.blocked_dns_events || 0).toLocaleString()} blocked`;
+  document.getElementById("kpi-syslog").textContent = (s.total_syslog_events || 0).toLocaleString();
+  const filtNote = data.syslog.filtered ? ` · ${data.syslog.filtered.toLocaleString()} noise skipped` : "";
+  document.getElementById("kpi-syslog-port").textContent = `UDP ${data.syslog.port}${filtNote}`;
 
   setPill("st-router", data.router.ok, "Connected", "Offline", data.router.error);
   setPill("st-adguard", data.adguard.ok, "Connected", "Auth Error", data.adguard.error);
   setPill("st-syslog", data.syslog.running, `UDP ${data.syslog.port}`, "Stopped", data.syslog.error);
+  const dbEl = document.getElementById("st-db");
+  if (dbEl && typeof data.db_bytes === "number") {
+    dbEl.textContent = fmtBytes(data.db_bytes);
+    dbEl.className = `pill ${data.db_bytes >= 150 * 1024 * 1024 ? "warn" : "ok"}`;
+    dbEl.title = "SQLite database size (manage retention in Router Syslog tab)";
+  }
 
-  const alertsBox = document.getElementById("alerts-list");
-  if (!data.recent_alerts.length) {
-    alertsBox.innerHTML = `<p class="muted-text">No active unacknowledged alerts. Everything looks quiet.</p>`;
-  } else {
-    alertsBox.innerHTML = data.recent_alerts.map(a => {
-      const devBtn = a.resolved_mac
-        ? ` · <button class="device-link" onclick="openDeviceDrawer('${esc(a.resolved_mac)}')">${esc(a.device_name || a.src_ip)}</button>`
-        : (a.src_ip ? ` · <code>${esc(a.src_ip)}</code>` : "");
-      return `
-        <div class="alert-item ${esc(a.severity)}">
-          <div>
-            <strong>${esc(a.title)}</strong>
-            <div class="alert-meta">${esc(a.details)}</div>
-            <div class="alert-meta">${esc(a.category)} · ${fmtTime(a.ts)}${devBtn}</div>
-          </div>
-          <button class="btn-secondary" onclick="ackAlert(${a.id})">Ack</button>
-        </div>
-      `;
-    }).join("");
+  if (currentTab === "overview") {
+    await Promise.all([loadAlertsList(), loadNotificationConfig(false), loadActivityTrends(false)]);
   }
 
   const topBlocked = document.getElementById("top-blocked");
@@ -195,13 +419,29 @@ async function loadDevices() {
 async function loadDns() {
   const search = encodeURIComponent(document.getElementById("dns-search").value.trim());
   const blocked = document.getElementById("dns-blocked-only").checked;
-  const [{ events }, rulesRes, antiBypassRes] = await Promise.all([
+  const [{ events }, rulesRes, antiBypassRes, blockedIpsRes] = await Promise.all([
     api(`/api/dns?limit=120&search=${search}&blocked_only=${blocked}`),
     api("/api/dns/rules"),
     api("/api/router/anti-bypass"),
+    api("/api/ips/blocked"),
   ]);
 
   renderAntiBypass(antiBypassRes);
+
+  const blockedIpsBox = document.getElementById("blocked-ips-list");
+  if (blockedIpsBox) {
+    const ips = (blockedIpsRes && blockedIpsRes.ips) || [];
+    if (!ips.length) {
+      blockedIpsBox.innerHTML = `<span class="muted-text small">No manual IP blocks active.</span>`;
+    } else {
+      blockedIpsBox.innerHTML = ips.map(item => `
+        <span class="tag" title="${item.active_on_router ? "Active in Flint 3 nftables" : "Persisted (will sync on reconnect)"}">
+          <code>${esc(item.ip)}</code>
+          <button title="Unblock IP" onclick="unblockIp('${escJsAttr(item.ip)}')">×</button>
+        </span>
+      `).join("");
+    }
+  }
 
   const rulesBox = document.getElementById("dns-rules-list");
   if (!rulesRes.ok) {
@@ -280,7 +520,7 @@ function renderFirewallTable() {
           : "");
       const vp = d.vpn_policy || "inherit";
       const dropBtn = (eff !== "allowed" && hasActiveVpn)
-        ? ` <button type="button" class="btn-danger" title="Force-disconnect active VPN flows via conntrack" onclick="dropDeviceActiveVpn('${esc(d.mac)}', '${esc(d.display_name || d.mac)}')">Drop Tunnel</button>`
+        ? ` <button type="button" class="btn-danger" title="Force-disconnect active VPN flows via conntrack" onclick="dropDeviceActiveVpn('${escJsAttr(d.mac)}', '${escJsAttr(d.display_name || d.mac)}')">Drop Tunnel</button>`
         : "";
       return `
         <tr>
@@ -524,7 +764,7 @@ function renderFirewallAdminTable() {
            <span class="pill ok">Protected (This Host)</span>
          </label>`
       : `<label class="checkbox-label">
-           <input type="checkbox" ${d.block_router_admin ? "checked" : ""} onchange="toggleDeviceAdminBlock('${esc(d.mac)}', '${esc(d.display_name || d.mac)}', this.checked, this)" />
+           <input type="checkbox" ${d.block_router_admin ? "checked" : ""} onchange="toggleDeviceAdminBlock('${escJsAttr(d.mac)}', '${escJsAttr(d.display_name || d.mac)}', this.checked, this)" />
            <span class="pill ${d.block_router_admin ? "danger" : "ok"}">${d.block_router_admin ? "Blocked" : "Allowed"}</span>
          </label>`;
     return `
@@ -550,7 +790,7 @@ function renderFirewallRulesPage(data) {
       <button type="button" class="btn-secondary" title="${esc(t.description)}" onclick="applyFwTemplate('${esc(t.id)}')">+ ${esc(t.name)}</button>
     `).join("");
 
-  // Populate Source Device dropdown (preserving selection if any)
+  // Populate Source Device dropdowns (preserving selection if any)
   const devSelect = document.getElementById("fwr-src-device");
   const prevVal = devSelect.value;
   devSelect.innerHTML = `<option value="">Entire source zone (all devices)</option>` +
@@ -558,6 +798,53 @@ function renderFirewallRulesPage(data) {
       `<option value="${esc(d.mac)}">${esc(d.display_name || d.mac)} (${esc(d.ip || d.mac)})</option>`
     ).join("");
   if (prevVal) devSelect.value = prevVal;
+
+  const schedDevSelect = document.getElementById("sched-device");
+  if (schedDevSelect) {
+    const prevSched = schedDevSelect.value;
+    schedDevSelect.innerHTML = `<option value="">Entire source zone (all devices)</option>` +
+      (data.devices || [])
+        .filter(d => !d.is_sentinel_host)
+        .map(d => `<option value="${esc(d.mac)}">${esc(d.display_name || d.mac)} (${esc(d.ip || d.mac)})</option>`)
+        .join("");
+    if (prevSched) schedDevSelect.value = prevSched;
+  }
+
+  // Scheduled Curfews table
+  const schedTbody = document.getElementById("fwr-sched-tbody");
+  if (schedTbody) {
+    const devByMac = {};
+    (data.devices || []).forEach(d => { devByMac[(d.mac || "").toLowerCase()] = d; });
+    const schedules = data.scheduled_rules || [];
+    if (!schedules.length) {
+      schedTbody.innerHTML = `<tr><td colspan="6" class="muted-text">No scheduled curfews yet. Pick a preset or device above to create one.</td></tr>`;
+    } else {
+      schedTbody.innerHTML = schedules.map(r => {
+        const mac = (r.src_mac || "").toLowerCase();
+        const dev = mac ? devByMac[mac] : null;
+        const targetLabel = dev
+          ? `${dev.display_name || mac} (${dev.ip || mac})`
+          : (mac ? `${r.src} (MAC ${mac})` : `All ${r.src}`);
+        const cleanName = (r.name || "").replace(/^FS Curfew:\s*/, "");
+        const startShort = (r.start_time || "").slice(0, 5);
+        const stopShort = (r.stop_time || "").slice(0, 5);
+        const portNote = r.dest_port ? `<span class="sub-host">Ports: ${esc(r.dest_port)}</span>` : "";
+        return `
+          <tr>
+            <td><span class="pill ${r.enabled ? "ok" : "muted"}">${r.enabled ? "Active" : "Paused"}</span></td>
+            <td><strong>${esc(cleanName)}</strong>${portNote}</td>
+            <td><code>${esc(targetLabel)}</code></td>
+            <td><code>${esc(startShort)} → ${esc(stopShort)}</code></td>
+            <td>${esc(r.weekdays || "Every day")}</td>
+            <td style="display:flex; gap:0.35rem;">
+              <button class="btn-secondary" onclick="toggleCustomFwRule('${esc(r.id)}', ${!r.enabled})">${r.enabled ? "Pause" : "Enable"}</button>
+              <button class="btn-danger" onclick="deleteCustomFwRule('${escJsAttr(r.id)}', '${escJsAttr(cleanName)}')">Delete</button>
+            </td>
+          </tr>
+        `;
+      }).join("");
+    }
+  }
 
   // Custom rules table
   const customTbody = document.getElementById("fwr-custom-tbody");
@@ -579,7 +866,7 @@ function renderFirewallRulesPage(data) {
           <td><span class="pill ${actCls}">${esc(r.target)}</span></td>
           <td style="display:flex; gap:0.35rem;">
             <button class="btn-secondary" onclick="toggleCustomFwRule('${esc(r.id)}', ${!r.enabled})">${r.enabled ? "Pause" : "Enable"}</button>
-            <button class="btn-danger" onclick="deleteCustomFwRule('${esc(r.id)}', '${esc(r.name)}')">Delete</button>
+            <button class="btn-danger" onclick="deleteCustomFwRule('${escJsAttr(r.id)}', '${escJsAttr(r.name)}')">Delete</button>
           </td>
         </tr>
       `;
@@ -951,10 +1238,50 @@ async function loadConnections() {
   `).join("");
 }
 
+let retentionInputsPopulated = false;
+
+async function loadStorageStats(forceInputs = false) {
+  const meta = document.getElementById("db-storage-meta");
+  if (!meta) return;
+  try {
+    const st = await api("/api/maintenance/storage");
+    const c = st.counts || {};
+    const parts = [
+      `<span class="pill ${st.total_bytes >= 150 * 1024 * 1024 ? "warn" : "ok"}">DB: ${esc(fmtBytes(st.total_bytes))}</span>`,
+      `<span class="pill muted">Syslog: ${(c.syslog_events || 0).toLocaleString()}</span>`,
+      `<span class="pill muted">DNS: ${(c.dns_events || 0).toLocaleString()}</span>`,
+      `<span class="pill muted">Alerts: ${(c.alerts || 0).toLocaleString()}</span>`,
+      `<span class="pill muted">GeoIP Cache: ${(c.ip_geo_cache || 0).toLocaleString()}</span>`,
+    ];
+    if (st.noisy_syslog_rows > 0) {
+      parts.push(`<span class="pill warn">${st.noisy_syslog_rows.toLocaleString()} noisy ICMP rows ready to purge</span>`);
+    }
+    if (st.syslog_filtered_session > 0) {
+      parts.push(`<span class="pill iot">${st.syslog_filtered_session.toLocaleString()} noise packets skipped this session</span>`);
+    }
+    if (st.last_cleanup) {
+      parts.push(`<span>Last cleanup: ${esc(fmtTime(st.last_cleanup))}</span>`);
+    }
+    meta.innerHTML = parts.join("");
+
+    if ((!retentionInputsPopulated || forceInputs) && st.retention) {
+      document.getElementById("ret-syslog-days").value = st.retention.syslog_days;
+      document.getElementById("ret-dns-days").value = st.retention.dns_days;
+      document.getElementById("ret-alerts-days").value = st.retention.alerts_days;
+      retentionInputsPopulated = true;
+    }
+  } catch (err) {
+    meta.textContent = `Unable to load storage stats: ${err.message}`;
+  }
+}
+
 async function loadSyslog() {
   const q = encodeURIComponent(document.getElementById("syslog-search").value.trim());
   const t = encodeURIComponent(document.getElementById("syslog-type").value);
-  const { events } = await api(`/api/syslog?limit=150&search=${q}&event_type=${t}`);
+  const [{ events }] = await Promise.all([
+    api(`/api/syslog?limit=150&search=${q}&event_type=${t}`),
+    loadStorageStats(false),
+  ]);
   const tbody = document.getElementById("syslog-tbody");
   if (!events.length) {
     tbody.innerHTML = `<tr><td colspan="5" class="muted-text">No syslog events received yet. Run ./scripts/enable_syslog.sh to stream live firewall & SSH logs here.</td></tr>`;
@@ -1442,13 +1769,25 @@ document.getElementById("block-domain-form").addEventListener("submit", async (e
   input.value = "";
 });
 
+window.unblockIp = async (ip) => {
+  try {
+    await api(`/api/ips/block-ip?ip=${encodeURIComponent(ip)}`, { method: "DELETE" });
+    showToast(`Unblocked IP ${ip} on Flint 3`);
+    await loadDns();
+  } catch (err) {
+    showToast(`Error: ${err.message}`);
+  }
+};
+
 document.getElementById("block-ip-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const input = document.getElementById("block-ip-input");
+  const ipVal = input.value.trim();
   try {
-    await api("/api/ips/block-ip", { method: "POST", body: JSON.stringify({ ip: input.value.trim() }) });
-    showToast(`Blocked IP ${input.value.trim()} on Flint 3`);
+    await api("/api/ips/block-ip", { method: "POST", body: JSON.stringify({ ip: ipVal }) });
+    showToast(`Blocked IP ${ipVal} on Flint 3`);
     input.value = "";
+    await loadDns();
   } catch (err) {
     showToast(`Error: ${err.message}`);
   }
@@ -1659,5 +1998,233 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
-refreshActiveTab();
-setInterval(refreshActiveTab, 10000);
+["alerts-status-filter", "alerts-sev-filter", "alerts-cat-filter"].forEach(id => {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener("change", loadAlertsList);
+});
+const alertsSearchEl = document.getElementById("alerts-search");
+if (alertsSearchEl) alertsSearchEl.addEventListener("input", loadAlertsList);
+
+document.getElementById("alerts-ack-low-btn").addEventListener("click", async () => {
+  if (!confirm("Acknowledge all unacknowledged LOW-severity alerts?")) return;
+  try {
+    const res = await api("/api/alerts/ack-bulk", {
+      method: "POST",
+      body: JSON.stringify({ severity: "low" }),
+    });
+    showToast(`Acknowledged ${(res.acknowledged || 0).toLocaleString()} low-severity alert(s)`);
+    await loadOverview();
+  } catch (err) {
+    showToast(`Error: ${err.message}`);
+  }
+});
+
+document.getElementById("alerts-ack-matching-btn").addEventListener("click", async () => {
+  const severity = document.getElementById("alerts-sev-filter").value;
+  const category = document.getElementById("alerts-cat-filter").value;
+  const search = document.getElementById("alerts-search").value.trim();
+  const scopeDesc = [severity && `severity=${severity}`, category && `category=${category}`, search && `search="${search}"`]
+    .filter(Boolean)
+    .join(", ") || "ALL unacknowledged alerts";
+  if (!confirm(`Acknowledge all unacknowledged alerts matching: ${scopeDesc}?`)) return;
+  try {
+    const res = await api("/api/alerts/ack-bulk", {
+      method: "POST",
+      body: JSON.stringify({ severity, category, search }),
+    });
+    showToast(`Acknowledged ${(res.acknowledged || 0).toLocaleString()} alert(s)`);
+    await loadOverview();
+  } catch (err) {
+    showToast(`Error: ${err.message}`);
+  }
+});
+
+document.getElementById("db-retention-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("/api/maintenance/cleanup", {
+      method: "POST",
+      body: JSON.stringify({
+        syslog_days: parseInt(document.getElementById("ret-syslog-days").value, 10),
+        dns_days: parseInt(document.getElementById("ret-dns-days").value, 10),
+        alerts_days: parseInt(document.getElementById("ret-alerts-days").value, 10),
+        save_only: true,
+      }),
+    });
+    showToast("Database retention settings saved");
+    await loadStorageStats(true);
+  } catch (err) {
+    showToast(`Error: ${err.message}`);
+  }
+});
+
+document.getElementById("db-cleanup-btn").addEventListener("click", async () => {
+  showToast("Purging noisy ICMP logs, pruning expired rows & vacuuming DB...");
+  try {
+    const res = await api("/api/maintenance/cleanup", {
+      method: "POST",
+      body: JSON.stringify({
+        syslog_days: parseInt(document.getElementById("ret-syslog-days").value, 10),
+        dns_days: parseInt(document.getElementById("ret-dns-days").value, 10),
+        alerts_days: parseInt(document.getElementById("ret-alerts-days").value, 10),
+        purge_noise: true,
+        vacuum: true,
+        save_only: false,
+      }),
+    });
+    showToast(`Purged ${(res.total_deleted || 0).toLocaleString()} rows · Reclaimed ${fmtBytes(res.reclaimed_bytes || 0)}`);
+    await loadStorageStats(true);
+    await loadOverview();
+  } catch (err) {
+    showToast(`Error: ${err.message}`);
+  }
+});
+
+document.getElementById("notify-config-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("/api/notifications/config", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: document.getElementById("notify-enabled").checked,
+        min_severity: document.getElementById("notify-min-sev").value,
+        ntfy_url: document.getElementById("notify-ntfy-url").value.trim(),
+        ntfy_token: document.getElementById("notify-ntfy-token").value.trim(),
+        webhook_url: document.getElementById("notify-webhook-url").value.trim(),
+        pushover_user: document.getElementById("notify-pushover-user").value.trim(),
+        pushover_token: document.getElementById("notify-pushover-token").value.trim(),
+      }),
+    });
+    showToast("Notification settings saved");
+    await loadNotificationConfig(true);
+  } catch (err) {
+    showToast(`Error: ${err.message}`);
+  }
+});
+
+document.getElementById("notify-test-btn").addEventListener("click", async () => {
+  showToast("Sending test notification...");
+  try {
+    const res = await api("/api/notifications/test", { method: "POST" });
+    const chans = (res.results || []).filter(r => r.ok).map(r => r.channel).join(", ");
+    showToast(`Test notification delivered via ${chans || "configured channel"}`);
+    await loadNotificationConfig(false);
+  } catch (err) {
+    showToast(`Test failed: ${err.message}`);
+    await loadNotificationConfig(false);
+  }
+});
+
+window.applyCurfewPreset = (preset) => {
+  const days = preset === "weekend" ? new Set(["Fri", "Sat"]) : new Set(["Sun", "Mon", "Tue", "Wed", "Thu"]);
+  document.getElementById("sched-name").value = preset === "weekend" ? "Weekend Late Curfew" : "School Night Bedtime";
+  document.getElementById("sched-start").value = preset === "weekend" ? "23:30" : "22:00";
+  document.getElementById("sched-stop").value = preset === "weekend" ? "08:00" : "07:00";
+  document.getElementById("sched-ports").value = "";
+  document.querySelectorAll(".sched-day").forEach(cb => {
+    cb.checked = days.has(cb.value);
+  });
+  showToast("Curfew preset filled — choose a Target Device, then click Add Curfew Schedule");
+};
+
+document.getElementById("fwr-sched-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const weekdays = Array.from(document.querySelectorAll(".sched-day:checked")).map(cb => cb.value);
+  if (!weekdays.length) {
+    showToast("Select at least one day of the week");
+    return;
+  }
+  const ports = document.getElementById("sched-ports").value.trim();
+  showToast("Validating with fw4 check & saving curfew schedule on Flint 3...");
+  try {
+    const res = await api("/api/firewall/schedules", {
+      method: "POST",
+      body: JSON.stringify({
+        name: document.getElementById("sched-name").value.trim(),
+        src_mac: document.getElementById("sched-device").value,
+        src: document.getElementById("sched-src").value,
+        dest: "wan",
+        start_time: document.getElementById("sched-start").value,
+        stop_time: document.getElementById("sched-stop").value,
+        weekdays,
+        proto: ports ? "tcp udp" : "all",
+        dest_port: ports,
+        log: document.getElementById("sched-log").checked,
+      }),
+    });
+    renderFirewallRulesPage({ ...cachedFwRulesData, ...res });
+    loadFirewallRuleset(true);
+    document.getElementById("sched-name").value = "";
+    document.getElementById("sched-ports").value = "";
+    showToast("Scheduled curfew saved & active on Flint 3");
+  } catch (err) {
+    showToast(`Error: ${err.message}`);
+  }
+});
+
+document.getElementById("login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const username = document.getElementById("login-username").value.trim();
+  const password = document.getElementById("login-password").value;
+  try {
+    await api("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    });
+    document.getElementById("login-password").value = "";
+    hideLoginOverlay();
+    document.getElementById("btn-logout").classList.remove("hidden");
+    showToast(`Signed in as ${username}`);
+    refreshActiveTab();
+  } catch (err) {
+    showLoginOverlay(err.message || "Invalid credentials");
+  }
+});
+
+document.getElementById("btn-logout").addEventListener("click", async () => {
+  await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+  showLoginOverlay("Signed out.");
+});
+
+async function initAuthAndStart() {
+  try {
+    const st = await api("/api/auth/status");
+    const logoutBtn = document.getElementById("btn-logout");
+    if (st.auth_enabled) {
+      logoutBtn.classList.remove("hidden");
+      if (!st.authenticated) {
+        showLoginOverlay("");
+        return;
+      }
+    } else {
+      logoutBtn.classList.add("hidden");
+    }
+  } catch {
+    // Continue if auth status check fails
+  }
+  refreshActiveTab();
+}
+
+document.getElementById("trends-hours-select").addEventListener("change", () => loadActivityTrends(true));
+
+function exportFilteredAlerts(fmt) {
+  const statusVal = (document.getElementById("alerts-status-filter") || {}).value || "unacked";
+  const sev = (document.getElementById("alerts-sev-filter") || {}).value || "";
+  const cat = (document.getElementById("alerts-cat-filter") || {}).value || "";
+  const search = (document.getElementById("alerts-search") || {}).value?.trim() || "";
+  const params = new URLSearchParams({
+    format: fmt,
+    unacked_only: String(statusVal !== "all"),
+    severity: sev,
+    category: cat,
+    search,
+  });
+  window.location.href = `/api/alerts/export?${params.toString()}`;
+}
+document.getElementById("alerts-export-csv-btn").addEventListener("click", () => exportFilteredAlerts("csv"));
+document.getElementById("alerts-export-json-btn").addEventListener("click", () => exportFilteredAlerts("json"));
+
+initAuthAndStart();
+setInterval(() => {
+  if (!authRequiredLocked) refreshActiveTab();
+}, 10000);
