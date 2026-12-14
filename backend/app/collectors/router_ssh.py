@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shlex
 import warnings
 from dataclasses import dataclass, field
 from typing import Any
@@ -754,6 +755,7 @@ class RouterSSHClient:
         proto: str = "tcp udp",
         src_ip: str = "",
         src_mac: str = "",
+        src_macs: list[str] | None = None,
         dest_ip: str = "",
         dest_port: str = "",
         log: bool = True,
@@ -787,9 +789,22 @@ class RouterSSHClient:
         clean_dest_ip = cls._validate_ip_or_cidr(dest_ip)
         clean_ports = cls._validate_port_spec(dest_port) if clean_proto in ("tcp udp", "tcp", "udp") else ""
 
-        clean_mac = (src_mac or "").strip().lower()
-        if clean_mac and not MAC_RE.match(clean_mac):
-            raise ValueError(f"Invalid source MAC: {src_mac}")
+        raw_macs: list[str] = []
+        if src_mac:
+            raw_macs.extend(re.split(r"[\s,]+", src_mac.strip()))
+        if src_macs:
+            for m in src_macs:
+                if m:
+                    raw_macs.extend(re.split(r"[\s,]+", m.strip()))
+        clean_macs: list[str] = []
+        for m in raw_macs:
+            cm = m.strip().lower()
+            if not cm:
+                continue
+            if not MAC_RE.match(cm):
+                raise ValueError(f"Invalid source MAC: {m}")
+            if cm not in clean_macs:
+                clean_macs.append(cm)
 
         cmds = [
             f"uci -q delete firewall.{section_id} || true",
@@ -805,8 +820,11 @@ class RouterSSHClient:
             cmds.append(f"uci set firewall.{section_id}.dest='{clean_dest}'")
         if clean_src_ip:
             cmds.append(f"uci set firewall.{section_id}.src_ip='{clean_src_ip}'")
-        if clean_mac:
-            cmds.append(f"uci set firewall.{section_id}.src_mac='{clean_mac}'")
+        if len(clean_macs) == 1:
+            cmds.append(f"uci set firewall.{section_id}.src_mac='{clean_macs[0]}'")
+        elif len(clean_macs) > 1:
+            for cm in clean_macs:
+                cmds.append(f"uci add_list firewall.{section_id}.src_mac='{cm}'")
         if clean_dest_ip:
             cmds.append(f"uci set firewall.{section_id}.dest_ip='{clean_dest_ip}'")
         if clean_ports:
@@ -910,13 +928,18 @@ class RouterSSHClient:
             cmds.append(f"uci set firewall.{section_id}.log_limit='10/minute'")
         return cmds
 
-    async def get_firewall_overview(self) -> dict[str, Any]:
-        """Read OpenWrt fw4 zones, custom rules (fs_rule_*), curfews (fs_sched_*), and system rules."""
+    @staticmethod
+    def _parse_uci_value_tokens(rhs: str) -> list[str]:
+        raw = rhs.strip()
+        if not raw:
+            return []
         try:
-            raw = await self.run("uci show firewall 2>/dev/null || true", timeout=12)
-        except Exception as exc:
-            return {"ok": False, "error": str(exc), "zones": [], "custom_rules": [], "scheduled_rules": [], "system_rules": []}
+            return shlex.split(raw)
+        except ValueError:
+            return [raw.strip("'")]
 
+    @staticmethod
+    def _parse_uci_firewall_sections(raw: str) -> tuple[list[str], dict[str, dict[str, Any]]]:
         sections: dict[str, dict[str, Any]] = {}
         order: list[str] = []
         for line in raw.splitlines():
@@ -924,7 +947,8 @@ class RouterSSHClient:
             if not line.startswith("firewall.") or "=" not in line:
                 continue
             lhs, rhs = line.split("=", 1)
-            val = rhs.strip().strip("'")
+            tokens = RouterSSHClient._parse_uci_value_tokens(rhs)
+            val = " ".join(tokens) if len(tokens) > 1 else (tokens[0] if tokens else "")
             parts = lhs.split(".")
             if len(parts) == 2:
                 sec = parts[1]
@@ -937,6 +961,51 @@ class RouterSSHClient:
                     sections[sec] = {"_id": sec, "_type": ""}
                     order.append(sec)
                 sections[sec][opt] = val
+                sections[sec][f"_list_{opt}"] = tokens
+        return order, sections
+
+    @staticmethod
+    def build_reorder_custom_rules_commands(
+        all_section_order: list[str],
+        desired_rule_ids: list[str],
+    ) -> list[str]:
+        """Build safe `uci reorder` commands to place managed `fs_rule_*` sections in desired order."""
+        cleaned: list[str] = []
+        for rid in desired_rule_ids or []:
+            r = (rid or "").strip()
+            if not re.match(r"^fs_rule_[a-z0-9]{4,16}$", r):
+                raise ValueError(f"Invalid managed firewall rule id: {rid}")
+            if r in cleaned:
+                raise ValueError(f"Duplicate firewall rule id: {r}")
+            cleaned.append(r)
+
+        existing_managed = [sec for sec in all_section_order if sec.startswith("fs_rule_")]
+        if not existing_managed:
+            return []
+        if set(cleaned) != set(existing_managed):
+            raise ValueError("Rule list does not match current managed rules on the Flint 3; refresh and try again.")
+        if cleaned == existing_managed:
+            return []
+
+        start_pos = min(i for i, sec in enumerate(all_section_order) if sec in set(cleaned))
+        cur = list(all_section_order)
+        cmds: list[str] = []
+        for offset, sec in enumerate(cleaned):
+            target_pos = start_pos + offset
+            if cur[target_pos] != sec:
+                cur.remove(sec)
+                cur.insert(target_pos, sec)
+                cmds.append(f"uci reorder firewall.{sec}={target_pos}")
+        return cmds
+
+    async def get_firewall_overview(self) -> dict[str, Any]:
+        """Read OpenWrt fw4 zones, custom rules (fs_rule_*), curfews (fs_sched_*), and system rules."""
+        try:
+            raw = await self.run("uci show firewall 2>/dev/null || true", timeout=12)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "zones": [], "custom_rules": [], "scheduled_rules": [], "system_rules": []}
+
+        order, sections = self._parse_uci_firewall_sections(raw)
 
         zones: list[dict[str, Any]] = []
         custom_rules: list[dict[str, Any]] = []
@@ -959,6 +1028,8 @@ class RouterSSHClient:
                     }
                 )
             elif stype in ("rule", "redirect"):
+                raw_mac_tokens = s.get("_list_src_mac") or ([] if not s.get("src_mac") else s["src_mac"].split())
+                src_macs = [m.lower() for m in raw_mac_tokens if MAC_RE.match(m.strip())]
                 rule_obj = {
                     "id": sec,
                     "type": stype,
@@ -966,7 +1037,8 @@ class RouterSSHClient:
                     "src": s.get("src", "*"),
                     "dest": s.get("dest", "router" if stype == "rule" else ""),
                     "src_ip": s.get("src_ip", ""),
-                    "src_mac": s.get("src_mac", ""),
+                    "src_mac": " ".join(src_macs) if src_macs else s.get("src_mac", ""),
+                    "src_macs": src_macs,
                     "dest_ip": s.get("dest_ip", ""),
                     "dest_port": s.get("dest_port", s.get("src_dport", "")),
                     "proto": s.get("proto", "all"),
@@ -1037,6 +1109,22 @@ class RouterSSHClient:
             "else uci revert firewall; echo 'fw4 check failed' >&2; exit 1; fi"
         )
         await self.run(script, timeout=20)
+        return await self.get_firewall_overview()
+
+    async def reorder_custom_firewall_rules(self, rule_ids: list[str]) -> dict[str, Any]:
+        """Reorder Flint-Sentinel managed `fs_rule_*` rules in OpenWrt UCI and reload fw4."""
+        raw = await self.run("uci show firewall 2>/dev/null || true", timeout=12)
+        order, _ = self._parse_uci_firewall_sections(raw)
+        cmds = self.build_reorder_custom_rules_commands(order, rule_ids)
+        if cmds:
+            script = (
+                "set -e; "
+                + "; ".join(cmds)
+                + "; if fw4 check >/dev/null 2>&1; then "
+                + "uci commit firewall; /etc/init.d/firewall reload; "
+                + "else uci revert firewall; echo 'fw4 check failed, reverted rule order' >&2; exit 1; fi"
+            )
+            await self.run(script, timeout=20)
         return await self.get_firewall_overview()
 
     async def quarantine_mac(self, mac: str) -> None:

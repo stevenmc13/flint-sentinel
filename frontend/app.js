@@ -780,6 +780,85 @@ function renderFirewallAdminTable() {
   }).join("");
 }
 
+let selectedFwRuleMacs = [];
+let draggedFwRuleId = null;
+let fwRuleReordering = false;
+
+function renderSelectedFwRuleDevices() {
+  const chipsEl = document.getElementById("fwr-src-devices-chips");
+  const devSelect = document.getElementById("fwr-src-device");
+  const devices = (cachedFwRulesData && cachedFwRulesData.devices) || [];
+  const devByMac = {};
+  devices.forEach(d => { devByMac[(d.mac || "").toLowerCase()] = d; });
+
+  if (devSelect) {
+    const selectedSet = new Set(selectedFwRuleMacs);
+    devSelect.innerHTML = `<option value="">+ Add source device (${selectedFwRuleMacs.length ? `${selectedFwRuleMacs.length} selected` : "blank = entire source zone"})...</option>` +
+      devices
+        .filter(d => !selectedSet.has((d.mac || "").toLowerCase()))
+        .map(d => `<option value="${esc((d.mac || "").toLowerCase())}">${esc(d.display_name || d.mac)} (${esc(d.ip || d.mac)})</option>`)
+        .join("");
+    devSelect.value = "";
+  }
+
+  if (!chipsEl) return;
+  if (!selectedFwRuleMacs.length) {
+    chipsEl.innerHTML = `<span class="muted-text small">Scope: entire source zone (all devices)</span>`;
+    return;
+  }
+  const chips = selectedFwRuleMacs.map(mac => {
+    const d = devByMac[mac];
+    const label = d ? `${d.display_name || mac} (${d.ip || mac})` : mac;
+    return `<span class="tag" title="${esc(mac)}">${esc(label)} <button type="button" aria-label="Remove device" onclick="removeSelectedFwRuleDevice('${escJsAttr(mac)}')">×</button></span>`;
+  }).join("");
+  const clearBtn = selectedFwRuleMacs.length > 1
+    ? `<button type="button" class="fwr-clear-chips-btn" onclick="clearSelectedFwRuleDevices()">Clear all</button>`
+    : "";
+  chipsEl.innerHTML = chips + clearBtn;
+}
+
+window.removeSelectedFwRuleDevice = (mac) => {
+  const target = (mac || "").toLowerCase();
+  selectedFwRuleMacs = selectedFwRuleMacs.filter(m => m !== target);
+  renderSelectedFwRuleDevices();
+};
+
+window.clearSelectedFwRuleDevices = () => {
+  selectedFwRuleMacs = [];
+  renderSelectedFwRuleDevices();
+};
+
+async function saveCustomFwRuleOrder(newOrderIds) {
+  if (fwRuleReordering || !Array.isArray(newOrderIds) || !newOrderIds.length) return;
+  fwRuleReordering = true;
+  showToast("Saving firewall rule order on Flint 3...");
+  try {
+    const res = await api("/api/firewall/rules/reorder", {
+      method: "POST",
+      body: JSON.stringify({ rule_ids: newOrderIds }),
+    });
+    renderFirewallRulesPage({ ...cachedFwRulesData, ...res });
+    loadFirewallRuleset(true);
+    showToast("Firewall rule order updated & active on Flint 3");
+  } catch (err) {
+    if (cachedFwRulesData) renderFirewallRulesPage(cachedFwRulesData);
+    showToast(`Reorder failed: ${err.message}`);
+  } finally {
+    fwRuleReordering = false;
+  }
+}
+
+window.moveCustomFwRule = (ruleId, delta) => {
+  if (!cachedFwRulesData || fwRuleReordering) return;
+  const ids = (cachedFwRulesData.custom_rules || []).map(r => r.id);
+  const idx = ids.indexOf(ruleId);
+  const nextIdx = idx + delta;
+  if (idx < 0 || nextIdx < 0 || nextIdx >= ids.length) return;
+  const [item] = ids.splice(idx, 1);
+  ids.splice(nextIdx, 0, item);
+  saveCustomFwRuleOrder(ids);
+};
+
 function renderFirewallRulesPage(data) {
   cachedFwRulesData = data;
 
@@ -790,14 +869,8 @@ function renderFirewallRulesPage(data) {
       <button type="button" class="btn-secondary" title="${esc(t.description)}" onclick="applyFwTemplate('${esc(t.id)}')">+ ${esc(t.name)}</button>
     `).join("");
 
-  // Populate Source Device dropdowns (preserving selection if any)
-  const devSelect = document.getElementById("fwr-src-device");
-  const prevVal = devSelect.value;
-  devSelect.innerHTML = `<option value="">Entire source zone (all devices)</option>` +
-    (data.devices || []).map(d =>
-      `<option value="${esc(d.mac)}">${esc(d.display_name || d.mac)} (${esc(d.ip || d.mac)})</option>`
-    ).join("");
-  if (prevVal) devSelect.value = prevVal;
+  // Populate multi-device Source Device picker & chips
+  renderSelectedFwRuleDevices();
 
   const schedDevSelect = document.getElementById("sched-device");
   if (schedDevSelect) {
@@ -810,11 +883,12 @@ function renderFirewallRulesPage(data) {
     if (prevSched) schedDevSelect.value = prevSched;
   }
 
+  const devByMac = {};
+  (data.devices || []).forEach(d => { devByMac[(d.mac || "").toLowerCase()] = d; });
+
   // Scheduled Curfews table
   const schedTbody = document.getElementById("fwr-sched-tbody");
   if (schedTbody) {
-    const devByMac = {};
-    (data.devices || []).forEach(d => { devByMac[(d.mac || "").toLowerCase()] = d; });
     const schedules = data.scheduled_rules || [];
     if (!schedules.length) {
       schedTbody.innerHTML = `<tr><td colspan="6" class="muted-text">No scheduled curfews yet. Pick a preset or device above to create one.</td></tr>`;
@@ -846,21 +920,46 @@ function renderFirewallRulesPage(data) {
     }
   }
 
-  // Custom rules table
+  // Custom rules table (supports drag-and-drop priority ordering + multi-device display)
   const customTbody = document.getElementById("fwr-custom-tbody");
   const custom = data.custom_rules || [];
   if (!custom.length) {
-    customTbody.innerHTML = `<tr><td colspan="7" class="muted-text">No custom Flint Sentinel firewall rules yet. Use a Quick Template or the form above to add one.</td></tr>`;
+    customTbody.innerHTML = `<tr><td colspan="8" class="muted-text">No custom Flint Sentinel firewall rules yet. Use a Quick Template or the form above to add one.</td></tr>`;
   } else {
-    customTbody.innerHTML = custom.map(r => {
-      const srcDesc = r.src_mac ? `${r.src} (MAC ${r.src_mac})` : (r.src_ip ? `${r.src} (${r.src_ip})` : r.src);
+    customTbody.innerHTML = custom.map((r, idx) => {
+      const macList = (Array.isArray(r.src_macs) && r.src_macs.length)
+        ? r.src_macs
+        : (r.src_mac ? r.src_mac.split(/\s+/).filter(Boolean) : []);
+      let srcHtml = "";
+      if (macList.length) {
+        const labels = macList.map(m => {
+          const d = devByMac[m.toLowerCase()];
+          return d ? `${d.display_name || m}` : m;
+        });
+        const macSummary = macList.join(", ");
+        srcHtml = `<code title="${esc(macSummary)}">${esc(r.src)}: ${esc(labels.join(", "))}</code>` +
+          `<span class="sub-host">${esc(macList.length > 2 ? `${macList.length} MACs` : macSummary)}</span>`;
+      } else {
+        const srcDesc = r.src_ip ? `${r.src} (${r.src_ip})` : r.src;
+        srcHtml = `<code>${esc(srcDesc)}</code>`;
+      }
       const dstDesc = r.dest_ip ? `${r.dest || "any"} (${r.dest_ip})` : (r.dest || "router");
       const actCls = r.target === "ACCEPT" ? "ok" : "danger";
+      const isFirst = idx === 0;
+      const isLast = idx === custom.length - 1;
       return `
-        <tr>
+        <tr class="fwr-draggable-row" draggable="true" data-rule-id="${esc(r.id)}">
+          <td>
+            <div class="rule-order-cell">
+              <span class="drag-handle" title="Grab and drag to reorder">⋮⋮</span>
+              <span class="rule-order-num">#${idx + 1}</span>
+              <button type="button" class="rule-move-btn" title="Move up" ${isFirst ? "disabled" : ""} onclick="moveCustomFwRule('${escJsAttr(r.id)}', -1)">▲</button>
+              <button type="button" class="rule-move-btn" title="Move down" ${isLast ? "disabled" : ""} onclick="moveCustomFwRule('${escJsAttr(r.id)}', 1)">▼</button>
+            </div>
+          </td>
           <td><span class="pill ${r.enabled ? "ok" : "muted"}">${r.enabled ? "Active" : "Paused"}</span></td>
           <td><strong>${esc(r.name.replace(/^FS:\s*/, ""))}</strong></td>
-          <td><code>${esc(srcDesc)}</code></td>
+          <td>${srcHtml}</td>
           <td><code>${esc(dstDesc)}</code></td>
           <td><code>${esc(r.proto)}${r.dest_port ? ` : ${esc(r.dest_port)}` : ""}</code></td>
           <td><span class="pill ${actCls}">${esc(r.target)}</span></td>
@@ -1825,6 +1924,95 @@ document.getElementById("fw-sync-btn").addEventListener("click", async () => {
   }
 });
 
+document.getElementById("fwr-src-device").addEventListener("change", (e) => {
+  const mac = (e.target.value || "").trim().toLowerCase();
+  if (mac && !selectedFwRuleMacs.includes(mac)) {
+    selectedFwRuleMacs.push(mac);
+  }
+  renderSelectedFwRuleDevices();
+});
+
+const fwrCustomTbody = document.getElementById("fwr-custom-tbody");
+function clearFwDragIndicators() {
+  fwrCustomTbody.querySelectorAll("tr.fwr-draggable-row").forEach(tr => {
+    tr.classList.remove("drag-over-top", "drag-over-bottom", "dragging");
+  });
+}
+
+fwrCustomTbody.addEventListener("dragstart", (e) => {
+  if (fwRuleReordering || e.target.closest("button")) {
+    e.preventDefault();
+    return;
+  }
+  const row = e.target.closest("tr.fwr-draggable-row");
+  if (!row) return;
+  draggedFwRuleId = row.dataset.ruleId;
+  row.classList.add("dragging");
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", draggedFwRuleId);
+  }
+});
+
+fwrCustomTbody.addEventListener("dragover", (e) => {
+  if (!draggedFwRuleId) return;
+  const targetRow = e.target.closest("tr.fwr-draggable-row");
+  if (!targetRow || targetRow.dataset.ruleId === draggedFwRuleId) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+  fwrCustomTbody.querySelectorAll("tr.fwr-draggable-row").forEach(tr => {
+    if (tr !== targetRow) tr.classList.remove("drag-over-top", "drag-over-bottom");
+  });
+  const rect = targetRow.getBoundingClientRect();
+  const insertBefore = e.clientY < rect.top + rect.height / 2;
+  targetRow.classList.toggle("drag-over-top", insertBefore);
+  targetRow.classList.toggle("drag-over-bottom", !insertBefore);
+});
+
+fwrCustomTbody.addEventListener("dragleave", (e) => {
+  const row = e.target.closest("tr.fwr-draggable-row");
+  if (row && !row.contains(e.relatedTarget)) {
+    row.classList.remove("drag-over-top", "drag-over-bottom");
+  }
+});
+
+fwrCustomTbody.addEventListener("drop", (e) => {
+  if (!draggedFwRuleId) return;
+  const targetRow = e.target.closest("tr.fwr-draggable-row");
+  e.preventDefault();
+  const sourceId = draggedFwRuleId;
+  draggedFwRuleId = null;
+  if (!targetRow || targetRow.dataset.ruleId === sourceId) {
+    clearFwDragIndicators();
+    return;
+  }
+  const draggedRow = fwrCustomTbody.querySelector(`tr[data-rule-id="${CSS.escape(sourceId)}"]`);
+  if (!draggedRow) {
+    clearFwDragIndicators();
+    return;
+  }
+  const rect = targetRow.getBoundingClientRect();
+  const insertBefore = e.clientY < rect.top + rect.height / 2;
+  clearFwDragIndicators();
+  if (insertBefore) {
+    fwrCustomTbody.insertBefore(draggedRow, targetRow);
+  } else {
+    fwrCustomTbody.insertBefore(draggedRow, targetRow.nextSibling);
+  }
+  const newOrder = Array.from(fwrCustomTbody.querySelectorAll("tr.fwr-draggable-row"))
+    .map(tr => tr.dataset.ruleId)
+    .filter(Boolean);
+  const oldOrder = ((cachedFwRulesData && cachedFwRulesData.custom_rules) || []).map(r => r.id);
+  if (newOrder.length && newOrder.join(",") !== oldOrder.join(",")) {
+    saveCustomFwRuleOrder(newOrder);
+  }
+});
+
+fwrCustomTbody.addEventListener("dragend", () => {
+  draggedFwRuleId = null;
+  clearFwDragIndicators();
+});
+
 document.getElementById("fwr-create-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   showToast("Validating with fw4 check & applying firewall rule...");
@@ -1834,7 +2022,7 @@ document.getElementById("fwr-create-form").addEventListener("submit", async (e) 
       body: JSON.stringify({
         name: document.getElementById("fwr-name").value.trim(),
         target: document.getElementById("fwr-target").value,
-        src_mac: document.getElementById("fwr-src-device").value,
+        src_macs: [...selectedFwRuleMacs],
         src: document.getElementById("fwr-src").value,
         dest: document.getElementById("fwr-dest").value,
         proto: document.getElementById("fwr-proto").value,
@@ -1843,6 +2031,7 @@ document.getElementById("fwr-create-form").addEventListener("submit", async (e) 
         log: document.getElementById("fwr-log").checked,
       }),
     });
+    selectedFwRuleMacs = [];
     renderFirewallRulesPage({ ...cachedFwRulesData, ...res });
     loadFirewallRuleset(true);
     document.getElementById("fwr-name").value = "";

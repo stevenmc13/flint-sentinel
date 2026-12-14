@@ -125,6 +125,62 @@ class TestRouterSSH(unittest.IsolatedAsyncioTestCase):
                 target="REJECT",
             )
 
+    def test_custom_firewall_rule_multi_mac_and_uci_parsing(self) -> None:
+        cmds = RouterSSHClient.build_custom_firewall_rule_commands(
+            section_id="fs_rule_a1b2c3d4",
+            name="Allow Laptops Outbound SSH",
+            src="lan",
+            dest="wan",
+            target="ACCEPT",
+            proto="tcp",
+            src_macs=["AA:BB:CC:DD:EE:01", "aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:01"],
+            dest_port="22",
+        )
+        self.assertIn("uci add_list firewall.fs_rule_a1b2c3d4.src_mac='aa:bb:cc:dd:ee:01'", cmds)
+        self.assertIn("uci add_list firewall.fs_rule_a1b2c3d4.src_mac='aa:bb:cc:dd:ee:02'", cmds)
+        self.assertEqual(sum(1 for c in cmds if "src_mac=" in c), 2)
+
+        sample_uci = "\n".join(
+            [
+                "firewall.@defaults[0]=defaults",
+                "firewall.fs_rule_a1b2c3d4=rule",
+                "firewall.fs_rule_a1b2c3d4.name='FS: Allow Laptops Outbound SSH'",
+                "firewall.fs_rule_a1b2c3d4.src='lan'",
+                "firewall.fs_rule_a1b2c3d4.dest='wan'",
+                "firewall.fs_rule_a1b2c3d4.src_mac='aa:bb:cc:dd:ee:01' 'aa:bb:cc:dd:ee:02'",
+                "firewall.fs_rule_a1b2c3d4.target='ACCEPT'",
+                "firewall.fs_rule_b46af563=rule",
+                "firewall.fs_rule_b46af563.name='FS: Block Outbound SSH'",
+                "firewall.fs_rule_b46af563.src='lan'",
+                "firewall.fs_rule_b46af563.dest='wan'",
+                "firewall.fs_rule_b46af563.target='REJECT'",
+            ]
+        )
+        order, sections = RouterSSHClient._parse_uci_firewall_sections(sample_uci)
+        self.assertEqual(order, ["@defaults[0]", "fs_rule_a1b2c3d4", "fs_rule_b46af563"])
+        self.assertEqual(sections["fs_rule_a1b2c3d4"]["_list_src_mac"], ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"])
+
+    def test_build_reorder_custom_rules_commands(self) -> None:
+        all_secs = ["@defaults[0]", "@zone[0]", "fs_rule_aaaa1111", "fs_rule_bbbb2222", "fs_sched_9999aaaa", "fs_rule_cccc3333"]
+        cmds = RouterSSHClient.build_reorder_custom_rules_commands(
+            all_secs,
+            ["fs_rule_cccc3333", "fs_rule_aaaa1111", "fs_rule_bbbb2222"],
+        )
+        self.assertEqual(cmds, ["uci reorder firewall.fs_rule_cccc3333=2"])
+        # No-op when already in same order
+        self.assertEqual(
+            RouterSSHClient.build_reorder_custom_rules_commands(
+                all_secs,
+                ["fs_rule_aaaa1111", "fs_rule_bbbb2222", "fs_rule_cccc3333"],
+            ),
+            [],
+        )
+        # Reject mismatched or invalid IDs
+        with self.assertRaises(ValueError):
+            RouterSSHClient.build_reorder_custom_rules_commands(all_secs, ["fs_rule_aaaa1111"])
+        with self.assertRaises(ValueError):
+            RouterSSHClient.build_reorder_custom_rules_commands(all_secs, ["fs_sched_9999aaaa"])
+
     def test_scheduled_curfew_commands_and_validation(self) -> None:
         cmds = RouterSSHClient.build_scheduled_curfew_commands(
             section_id="fs_sched_1234abcd",

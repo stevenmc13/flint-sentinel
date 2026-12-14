@@ -334,11 +334,12 @@
                   <option value="ACCEPT">Allow (Accept)</option>
                 </select>
               </label>
-              <label>
-                <span>Source Device (Optional — overrides whole zone)</span>
+              <label class="fwr-multi-device-field">
+                <span>Source Device(s) (Optional — pick one or more, or leave empty for entire zone)</span>
                 <select id="fwr-src-device">
-                  <option value="">Entire source zone (all devices)</option>
+                  <option value="">+ Add source device (blank = entire source zone)...</option>
                 </select>
+                <div id="fwr-src-devices-chips" class="tag-list fwr-device-chips"></div>
               </label>
               <label>
                 <span>Source Zone</span>
@@ -467,13 +468,14 @@
           <div class="card-header">
             <div>
               <h3>Flint Sentinel Managed Firewall Rules</h3>
-              <span class="muted-text small">Custom <code>fs_rule_*</code> rules enforced on your Flint 3. Toggle or delete anytime.</span>
+              <span class="muted-text small">Custom <code>fs_rule_*</code> rules evaluated top-to-bottom on your Flint 3 (first match wins). Grab and drag any rule (or use ▲/▼) to change priority.</span>
             </div>
           </div>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
+                  <th style="width: 108px;">Order</th>
                   <th>Status</th>
                   <th>Rule Name</th>
                   <th>Source</th>

@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import logging
+import re
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .collectors.adguard import AdGuardClient
 from .collectors.router_ssh import RouterSSHClient
@@ -416,9 +417,14 @@ class CustomFirewallRulePayload(BaseModel):
     proto: str = "tcp udp"
     src_ip: str = ""
     src_mac: str = ""
+    src_macs: list[str] = Field(default_factory=list)
     dest_ip: str = ""
     dest_port: str = ""
     log: bool = True
+
+
+class ReorderFirewallRulesPayload(BaseModel):
+    rule_ids: list[str]
 
 
 class ToggleFirewallRulePayload(BaseModel):
@@ -1388,20 +1394,31 @@ async def get_firewall_ruleset(source: str = Query("nft_compact")) -> dict[str, 
 
 @app.post("/api/firewall/rules")
 async def create_firewall_rule(body: CustomFirewallRulePayload) -> dict[str, Any]:
+    all_macs: list[str] = []
+    for raw_m in ([body.src_mac] if body.src_mac.strip() else []) + list(body.src_macs or []):
+        for part in re.split(r"[\s,]+", (raw_m or "").strip()):
+            cm = part.strip().lower()
+            if cm and cm not in all_macs:
+                all_macs.append(cm)
+
     if (
         body.target.strip().upper() in ("REJECT", "DROP")
         and body.dest.strip().lower() in ("router", "")
-        and (body.src_mac.strip() or body.src_ip.strip())
+        and (all_macs or body.src_ip.strip())
     ):
-        resolved_ip = body.src_ip.strip()
-        if not resolved_ip and body.src_mac.strip():
-            dev = await state.db.get_device(body.src_mac.strip())
-            resolved_ip = (dev or {}).get("ip") or ""
-        if is_sentinel_host(mac=body.src_mac, ip=resolved_ip):
+        if body.src_ip.strip() and is_sentinel_host(ip=body.src_ip.strip()):
             raise HTTPException(
                 status_code=400,
                 detail="Self-protection: cannot create a router-blocking rule targeting the host running Flint Sentinel.",
             )
+        for m in all_macs:
+            dev = await state.db.get_device(m)
+            resolved_ip = (dev or {}).get("ip") or ""
+            if is_sentinel_host(mac=m, ip=resolved_ip):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Self-protection: cannot create a router-blocking rule targeting the host running Flint Sentinel.",
+                )
     section_id = f"fs_rule_{secrets.token_hex(4)}"
     try:
         fw = await state.ssh.create_custom_firewall_rule(
@@ -1412,13 +1429,24 @@ async def create_firewall_rule(body: CustomFirewallRulePayload) -> dict[str, Any
             target=body.target,
             proto=body.proto,
             src_ip=body.src_ip,
-            src_mac=body.src_mac,
+            src_macs=all_macs,
             dest_ip=body.dest_ip,
             dest_port=body.dest_port,
             log=body.log,
             enabled=True,
         )
         return {"ok": True, "section_id": section_id, **fw}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/firewall/rules/reorder")
+async def reorder_firewall_rules(body: ReorderFirewallRulesPayload) -> dict[str, Any]:
+    try:
+        fw = await state.ssh.reorder_custom_firewall_rules(body.rule_ids)
+        return {"ok": True, **fw}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:

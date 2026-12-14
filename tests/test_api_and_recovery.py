@@ -32,6 +32,7 @@ class FakeRouterSSH(RouterSSHClient):
         self.blocked_ips_live: set[str] = set()
         self.live_conns: list[dict] = []
         self.devices: list[dict] = []
+        self.custom_rules_live: list[dict] = []
 
     async def get_full_firewall_ruleset(self, *, source: str = "nft_compact") -> dict:
         return {
@@ -95,6 +96,32 @@ class FakeRouterSSH(RouterSSHClient):
     async def create_scheduled_curfew(self, **kwargs) -> dict:
         self.build_scheduled_curfew_commands(**kwargs)
         return {"ok": True, "zones": [], "custom_rules": [], "scheduled_rules": [{"id": kwargs["section_id"], "name": f"FS Curfew: {kwargs['name']}"}], "system_rules": []}
+
+    async def create_custom_firewall_rule(self, **kwargs) -> dict:
+        self.build_custom_firewall_rule_commands(**kwargs)
+        macs = list(kwargs.get("src_macs") or [])
+        self.custom_rules_live.append(
+            {
+                "id": kwargs["section_id"],
+                "name": f"FS: {kwargs['name']}",
+                "src": kwargs["src"],
+                "dest": kwargs["dest"],
+                "target": kwargs["target"],
+                "proto": kwargs.get("proto", "tcp udp"),
+                "src_mac": " ".join(macs),
+                "src_macs": macs,
+                "dest_port": kwargs.get("dest_port", ""),
+                "enabled": True,
+            }
+        )
+        return {"ok": True, "zones": [], "custom_rules": list(self.custom_rules_live), "scheduled_rules": [], "system_rules": []}
+
+    async def reorder_custom_firewall_rules(self, rule_ids: list[str]) -> dict:
+        order = ["@defaults[0]"] + [r["id"] for r in self.custom_rules_live]
+        self.build_reorder_custom_rules_commands(order, rule_ids)
+        by_id = {r["id"]: r for r in self.custom_rules_live}
+        self.custom_rules_live = [by_id[rid] for rid in rule_ids]
+        return {"ok": True, "zones": [], "custom_rules": list(self.custom_rules_live), "scheduled_rules": [], "system_rules": []}
 
 
 class FakeThreatIntel:
@@ -410,6 +437,61 @@ class TestAPIAndRecovery(unittest.IsolatedAsyncioTestCase):
             r_dev_json = await client.get("/api/devices/50:91:e3:fb:bd:fe/timeline/export?format=json")
             self.assertEqual(r_dev_json.status_code, 200)
             self.assertEqual(r_dev_json.json()["device"]["ip"], "192.168.8.177")
+
+    async def test_multi_device_custom_firewall_rule_and_reorder_api(self) -> None:
+        host_macs, host_ips = get_sentinel_host_identities(force_refresh=True)
+        host_ip = next(iter(host_ips), "192.168.8.166")
+        host_mac = next(iter(host_macs), "7a:6c:50:9c:95:05")
+        await self.db.upsert_device(host_mac, host_ip, hostname="SentinelHost")
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Self-protection blocks router-reject rule if ANY MAC in src_macs is the Sentinel host
+            r_self = await client.post(
+                "/api/firewall/rules",
+                json={
+                    "name": "Bad Lockout",
+                    "src": "lan",
+                    "dest": "router",
+                    "target": "REJECT",
+                    "src_macs": ["50:91:e3:fb:bd:fe", host_mac],
+                },
+            )
+            self.assertEqual(r_self.status_code, 400)
+
+            # Create rule 1 (Block SSH for all LAN)
+            r1 = await client.post(
+                "/api/firewall/rules",
+                json={"name": "Block Outbound SSH", "src": "lan", "dest": "wan", "target": "REJECT", "proto": "tcp", "dest_port": "22"},
+            )
+            self.assertEqual(r1.status_code, 200)
+            id1 = r1.json()["section_id"]
+
+            # Create rule 2 (Allow SSH for 2 laptops including Sentinel host — ACCEPT is allowed!)
+            r2 = await client.post(
+                "/api/firewall/rules",
+                json={
+                    "name": "Allow Laptops SSH",
+                    "src": "lan",
+                    "dest": "wan",
+                    "target": "ACCEPT",
+                    "proto": "tcp",
+                    "dest_port": "22",
+                    "src_macs": [host_mac, "aa:bb:cc:dd:ee:99"],
+                },
+            )
+            self.assertEqual(r2.status_code, 200)
+            id2 = r2.json()["section_id"]
+            self.assertEqual(r2.json()["custom_rules"][1]["src_macs"], [host_mac.lower(), "aa:bb:cc:dd:ee:99"])
+
+            # Reorder rule 2 ABOVE rule 1
+            r_ord = await client.post("/api/firewall/rules/reorder", json={"rule_ids": [id2, id1]})
+            self.assertEqual(r_ord.status_code, 200)
+            self.assertEqual([r["id"] for r in r_ord.json()["custom_rules"]], [id2, id1])
+
+            # Invalid reorder returns 400
+            r_bad = await client.post("/api/firewall/rules/reorder", json={"rule_ids": [id2]})
+            self.assertEqual(r_bad.status_code, 400)
 
 
 if __name__ == "__main__":

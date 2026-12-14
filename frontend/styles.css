@@ -465,6 +465,33 @@ button {
 }
 .tag button { padding: 0 0.35rem; border: none; background: transparent; color: var(--danger); }
 
+.fwr-device-chips { margin-top: 0.4rem; min-height: 1.7rem; align-items: center; }
+.fwr-device-chips .tag { background: rgba(56, 189, 248, 0.12); border-color: rgba(56, 189, 248, 0.35); color: var(--text); }
+.fwr-device-chips .tag button { font-size: 0.95rem; line-height: 1; color: #fca5a5; }
+.fwr-device-chips .tag button:hover { color: var(--danger); }
+.fwr-clear-chips-btn { padding: 0.18rem 0.45rem; font-size: 0.75rem; background: transparent; color: var(--muted); border: 1px dashed var(--border); }
+.fwr-clear-chips-btn:hover { color: var(--accent); border-color: var(--accent); }
+
+.fwr-draggable-row { transition: background 0.12s ease, opacity 0.12s ease; }
+.fwr-draggable-row:hover { background: rgba(56, 189, 248, 0.05); }
+.fwr-draggable-row.dragging { opacity: 0.45; background: rgba(56, 189, 248, 0.12); }
+.fwr-draggable-row.drag-over-top td { border-top: 2px solid var(--accent); }
+.fwr-draggable-row.drag-over-bottom td { border-bottom: 2px solid var(--accent); }
+.rule-order-cell { display: inline-flex; align-items: center; gap: 0.3rem; white-space: nowrap; }
+.drag-handle {
+  cursor: grab; color: var(--muted); font-size: 1rem; line-height: 1; padding: 0.15rem 0.2rem;
+  user-select: none; letter-spacing: -1px;
+}
+.fwr-draggable-row:active .drag-handle { cursor: grabbing; color: var(--accent); }
+.drag-handle:hover { color: var(--accent); }
+.rule-order-num { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; color: var(--muted); min-width: 1.5rem; }
+.rule-move-btn {
+  padding: 0.1rem 0.32rem; font-size: 0.68rem; line-height: 1.2;
+  background: var(--panel-alt); color: var(--muted); border: 1px solid var(--border); border-radius: 4px;
+}
+.rule-move-btn:hover:not(:disabled) { color: var(--accent); border-color: var(--accent); }
+.rule-move-btn:disabled { opacity: 0.3; cursor: not-allowed; }
+
 .toast {
   background: var(--panel-alt); border: 1px solid var(--accent); color: var(--text);
   padding: 0.5rem 0.9rem; border-radius: 8px; font-size: 0.84rem;
