@@ -6,7 +6,7 @@
   <title>Flint Sentinel — Home Network Security</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
   <link rel="shortcut icon" href="/static/favicon.svg" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261214a" />
 </head>
 <body>
   <div class="app-shell">
@@ -763,11 +763,19 @@
           <div class="attack-map-stage">
             <canvas id="ti-attack-map-canvas"></canvas>
             <div id="ti-attack-map-tooltip" class="map-tooltip hidden"></div>
+            <div class="map-zoom-controls" aria-label="Map zoom controls">
+              <button type="button" id="ti-map-zoom-in" class="map-zoom-btn" title="Zoom in (or scroll up / double-click)">+</button>
+              <button type="button" id="ti-map-zoom-out" class="map-zoom-btn" title="Zoom out (or scroll down)">−</button>
+              <button type="button" id="ti-map-zoom-level" class="map-zoom-level" title="Click to reset zoom to 1×">1.0×</button>
+              <button type="button" id="ti-map-zoom-home" class="map-zoom-btn" title="Center &amp; zoom on your Flint 3 location">⌖</button>
+              <button type="button" id="ti-map-zoom-reset" class="map-zoom-btn" title="Reset view to full world">↺</button>
+            </div>
             <div class="map-legend">
               <span><i class="legend-dot home"></i> Your Location</span>
               <span><i class="legend-dot inbound"></i> Inbound Threat IPS</span>
               <span><i class="legend-dot outbound"></i> Outbound Threat Block</span>
               <span><i class="legend-dot wan"></i> WAN Probe</span>
+              <span class="map-zoom-hint">Scroll to zoom · Drag to pan</span>
             </div>
           </div>
 
@@ -783,12 +791,12 @@
                   <table>
                     <thead>
                       <tr>
+                        <th>Timestamp</th>
                         <th>Origin IP</th>
                         <th>Location / ISP</th>
                         <th>Type</th>
                         <th>Ports</th>
                         <th>Hits</th>
-                        <th>Last Seen</th>
                       </tr>
                     </thead>
                     <tbody id="ti-map-attacks-tbody"></tbody>
@@ -1035,11 +1043,14 @@
       <form id="login-form" class="profile-form">
         <label>
           <span>Username</span>
-          <input id="login-username" type="text" value="admin" autocomplete="username" required />
+          <input id="login-username" type="text" value="admin" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required />
         </label>
         <label>
           <span>Password</span>
-          <input id="login-password" type="password" autocomplete="current-password" required />
+          <div class="password-field-wrap">
+            <input id="login-password" type="password" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" required />
+            <button type="button" id="login-password-toggle" class="btn-secondary password-toggle-btn" aria-label="Show password" onclick="toggleLoginPassword()">Show</button>
+          </div>
         </label>
         <div id="login-error" class="muted-text small hidden" style="color:#fca5a5;"></div>
         <button type="submit" class="btn-ok full">Sign In</button>
@@ -1047,7 +1058,7 @@
     </div>
   </div>
 
-  <script src="/static/attack-map.js"></script>
-  <script src="/static/app.js"></script>
+  <script src="/static/attack-map.js?v=20261214a"></script>
+  <script src="/static/app.js?v=20261214a"></script>
 </body>
 </html>

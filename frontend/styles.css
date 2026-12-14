@@ -276,6 +276,48 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0
 .legend-dot.inbound { background: #ef4444; box-shadow: 0 0 6px #ef4444; }
 .legend-dot.outbound { background: #f472b6; box-shadow: 0 0 6px #f472b6; }
 .legend-dot.wan { background: #a855f7; box-shadow: 0 0 6px #a855f7; }
+.map-zoom-hint { color: var(--muted); opacity: 0.72; padding-left: 0.45rem; border-left: 1px solid rgba(36, 50, 77, 0.9); }
+
+.map-zoom-controls {
+  position: absolute;
+  top: 0.65rem;
+  right: 0.75rem;
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  background: rgba(11, 16, 27, 0.86);
+  border: 1px solid rgba(36, 50, 77, 0.9);
+  border-radius: 8px;
+  padding: 0.22rem;
+  backdrop-filter: blur(5px);
+}
+.map-zoom-btn, .map-zoom-level {
+  background: var(--panel-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  font-size: 0.88rem;
+  font-weight: 700;
+  line-height: 1;
+}
+.map-zoom-btn { width: 28px; }
+.map-zoom-level {
+  min-width: 42px;
+  padding: 0 0.4rem;
+  font-size: 0.74rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--accent);
+}
+.map-zoom-btn:hover, .map-zoom-level:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
 
 .map-tooltip {
   position: absolute;
@@ -414,6 +456,25 @@ input[type="text"]:focus, input[type="number"]:focus, input[type="password"]:foc
   border-radius: 12px;
   padding: 1.4rem;
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+}
+.password-field-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.password-field-wrap input {
+  flex: 1;
+  min-width: 0;
+}
+.password-toggle-btn {
+  flex-shrink: 0;
+  padding: 0.42rem 0.65rem;
+  font-size: 0.78rem;
+}
+.attack-ts-cell {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.8rem;
 }
 
 .trends-grid {

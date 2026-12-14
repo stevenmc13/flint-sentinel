@@ -50,6 +50,16 @@ function fmtTime(iso) {
   return isNaN(d.getTime()) ? iso : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
+function fmtDateTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  const datePart = d.toLocaleDateString([], { day: "2-digit", month: "short" });
+  const timePart = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return `${datePart} ${timePart}`;
+}
+window.fmtDateTime = fmtDateTime;
+
 function groupPill(tag) {
   const meta = GROUP_META[tag] || GROUP_META.general;
   return `<span class="pill ${meta.cls}">${esc(meta.label)}</span>`;
@@ -1249,12 +1259,19 @@ let lastAttackMapFetchMs = 0;
 let attackMapInFlight = false;
 let cachedAttackMapData = null;
 
+function updateAttackMapZoomBadge(zoom) {
+  const badge = document.getElementById("ti-map-zoom-level");
+  if (badge) badge.textContent = `${(Number(zoom) || 1).toFixed(1)}×`;
+}
+
 function ensureAttackMapRenderer() {
   if (attackMapRenderer) return attackMapRenderer;
   const canvas = document.getElementById("ti-attack-map-canvas");
   const tooltip = document.getElementById("ti-attack-map-tooltip");
   if (!canvas || typeof window.AttackMapRenderer !== "function") return null;
   attackMapRenderer = new window.AttackMapRenderer(canvas, tooltip);
+  attackMapRenderer.onZoomChange = updateAttackMapZoomBadge;
+  updateAttackMapZoomBadge(attackMapRenderer.zoom);
   if (!worldGeoRequested) {
     worldGeoRequested = true;
     api("/api/threat-intel/attack-map/world-geo")
@@ -1330,16 +1347,20 @@ function renderAttackMapBreakdown(data) {
           : a.kind === "wan_drop"
             ? { cls: "watchlist", label: "WAN Probe" }
             : { cls: "danger", label: "Inbound IPS" };
+      const lastSeenLabel = fmtDateTime(a.last_ts);
+      const firstSub = (a.first_ts && a.first_ts !== a.last_ts)
+        ? `<span class="sub-host">First: ${esc(fmtDateTime(a.first_ts))}</span>`
+        : "";
       return `
         <tr class="map-attack-row"
             onmouseenter="highlightAttackOnMap('${esc(a.ip)}')"
             onmouseleave="highlightAttackOnMap(null)">
+          <td class="attack-ts-cell" title="${esc(a.last_ts || "")}"><code>${esc(lastSeenLabel)}</code>${firstSub}</td>
           <td><code>${esc(a.ip)}</code></td>
           <td><strong>${esc(loc)}</strong>${sub}</td>
           <td><span class="pill ${kindMeta.cls}">${kindMeta.label}</span></td>
           <td><code>${esc(ports)}</code></td>
           <td><strong>${(a.hits || 0).toLocaleString()}</strong></td>
-          <td>${fmtTime(a.last_ts)}</td>
         </tr>
       `;
     }).join("");
@@ -2250,6 +2271,26 @@ document.getElementById("ti-map-pause-btn").addEventListener("click", (e) => {
   r.setPaused(nextPaused);
   e.target.textContent = nextPaused ? "Resume" : "Pause";
 });
+document.getElementById("ti-map-zoom-in").addEventListener("click", () => {
+  const r = ensureAttackMapRenderer();
+  if (r) r.zoomIn();
+});
+document.getElementById("ti-map-zoom-out").addEventListener("click", () => {
+  const r = ensureAttackMapRenderer();
+  if (r) r.zoomOut();
+});
+document.getElementById("ti-map-zoom-level").addEventListener("click", () => {
+  const r = ensureAttackMapRenderer();
+  if (r) r.resetView();
+});
+document.getElementById("ti-map-zoom-reset").addEventListener("click", () => {
+  const r = ensureAttackMapRenderer();
+  if (r) r.resetView();
+});
+document.getElementById("ti-map-zoom-home").addEventListener("click", () => {
+  const r = ensureAttackMapRenderer();
+  if (r) r.focusHome(3.2);
+});
 document.getElementById("ti-map-home-btn").addEventListener("click", () => {
   const form = document.getElementById("ti-map-home-form");
   form.classList.toggle("hidden");
@@ -2467,6 +2508,16 @@ document.getElementById("fwr-sched-form").addEventListener("submit", async (e) =
     showToast(`Error: ${err.message}`);
   }
 });
+
+window.toggleLoginPassword = () => {
+  const inp = document.getElementById("login-password");
+  const btn = document.getElementById("login-password-toggle");
+  if (!inp || !btn) return;
+  const reveal = inp.type === "password";
+  inp.type = reveal ? "text" : "password";
+  btn.textContent = reveal ? "Hide" : "Show";
+  btn.setAttribute("aria-label", reveal ? "Hide password" : "Show password");
+};
 
 document.getElementById("login-form").addEventListener("submit", async (e) => {
   e.preventDefault();

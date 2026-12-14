@@ -39,9 +39,9 @@ class SessionAuthManager:
     def verify_credentials(self, username: str, password: str) -> bool:
         if not self.enabled:
             return True
-        expected_user = (settings.auth_username or "admin").strip()
+        expected_user = (settings.auth_username or "admin").strip().lower()
         expected_pass = settings.auth_password
-        user_ok = hmac.compare_digest((username or "").strip().encode("utf-8"), expected_user.encode("utf-8"))
+        user_ok = hmac.compare_digest((username or "").strip().lower().encode("utf-8"), expected_user.encode("utf-8"))
         pass_ok = hmac.compare_digest((password or "").encode("utf-8"), expected_pass.encode("utf-8"))
         return user_ok and pass_ok
 

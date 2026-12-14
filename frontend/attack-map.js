@@ -156,6 +156,20 @@
       this.rafId = null;
       this.lastFrameTs = 0;
 
+      // Interactive zoom & pan viewport state
+      this.minZoom = 1;
+      this.maxZoom = 8;
+      this.zoom = 1;
+      this.panX = 0;
+      this.panY = 0;
+      this.isDragging = false;
+      this._dragMoved = false;
+      this._dragStartX = 0;
+      this._dragStartY = 0;
+      this._dragOrigPanX = 0;
+      this._dragOrigPanY = 0;
+      this.onZoomChange = null;
+
       this._bindEvents();
       this._resize();
     }
@@ -170,10 +184,140 @@
 
       this.canvas.addEventListener("mousemove", e => this._onMouseMove(e));
       this.canvas.addEventListener("mouseleave", () => {
-        this.hoveredAttack = null;
-        this.hoveredHome = false;
-        this._hideTooltip();
+        if (!this.isDragging) {
+          this.hoveredAttack = null;
+          this.hoveredHome = false;
+          this._hideTooltip();
+        }
       });
+
+      this.canvas.addEventListener("wheel", e => this._onWheel(e), { passive: false });
+      this.canvas.addEventListener("mousedown", e => this._onMouseDown(e));
+      this.canvas.addEventListener("dblclick", e => this._onDoubleClick(e));
+      window.addEventListener("mousemove", e => this._onWindowMouseMove(e));
+      window.addEventListener("mouseup", () => this._onWindowMouseUp());
+    }
+
+    _clampPan() {
+      if (this.zoom <= 1.0001) {
+        this.zoom = 1;
+        this.panX = 0;
+        this.panY = 0;
+        return;
+      }
+      const minX = this.width * (1 - this.zoom);
+      const minY = this.height * (1 - this.zoom);
+      this.panX = Math.max(minX, Math.min(0, this.panX));
+      this.panY = Math.max(minY, Math.min(0, this.panY));
+    }
+
+    _notifyZoom() {
+      if (typeof this.onZoomChange === "function") {
+        this.onZoomChange(this.zoom);
+      }
+    }
+
+    worldToScreen(pt) {
+      return {
+        x: pt.x * this.zoom + this.panX,
+        y: pt.y * this.zoom + this.panY,
+      };
+    }
+
+    setZoomAt(nextZoom, anchorX, anchorY) {
+      const clamped = Math.max(this.minZoom, Math.min(this.maxZoom, nextZoom));
+      const ax = typeof anchorX === "number" ? anchorX : this.width / 2;
+      const ay = typeof anchorY === "number" ? anchorY : this.height / 2;
+      const worldX = (ax - this.panX) / this.zoom;
+      const worldY = (ay - this.panY) / this.zoom;
+      this.zoom = clamped;
+      this.panX = ax - worldX * this.zoom;
+      this.panY = ay - worldY * this.zoom;
+      this._clampPan();
+      this.baseDirty = true;
+      this._notifyZoom();
+      this._renderFrame(performance.now(), 0);
+    }
+
+    zoomIn() {
+      this.setZoomAt(this.zoom * 1.45, this.width / 2, this.height / 2);
+    }
+
+    zoomOut() {
+      this.setZoomAt(this.zoom / 1.45, this.width / 2, this.height / 2);
+    }
+
+    resetView() {
+      this.zoom = 1;
+      this.panX = 0;
+      this.panY = 0;
+      this.baseDirty = true;
+      this._notifyZoom();
+      this._renderFrame(performance.now(), 0);
+    }
+
+    focusHome(targetZoom = 3.2) {
+      if (!this._homePt) {
+        this.resetView();
+        return;
+      }
+      this.zoom = Math.max(this.minZoom, Math.min(this.maxZoom, targetZoom));
+      this.panX = this.width / 2 - this._homePt.x * this.zoom;
+      this.panY = this.height / 2 - this._homePt.y * this.zoom;
+      this._clampPan();
+      this.baseDirty = true;
+      this._notifyZoom();
+      this._renderFrame(performance.now(), 0);
+    }
+
+    _onWheel(e) {
+      e.preventDefault();
+      const rect = this.canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+      this.setZoomAt(this.zoom * factor, mx, my);
+    }
+
+    _onDoubleClick(e) {
+      const rect = this.canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      if (this.zoom >= this.maxZoom * 0.85) {
+        this.resetView();
+      } else {
+        this.setZoomAt(this.zoom * 1.8, mx, my);
+      }
+    }
+
+    _onMouseDown(e) {
+      if (e.button !== 0 || this.zoom <= 1.0001) return;
+      this.isDragging = true;
+      this._dragMoved = false;
+      this._dragStartX = e.clientX;
+      this._dragStartY = e.clientY;
+      this._dragOrigPanX = this.panX;
+      this._dragOrigPanY = this.panY;
+      this.canvas.style.cursor = "grabbing";
+      this._hideTooltip();
+    }
+
+    _onWindowMouseMove(e) {
+      if (!this.isDragging) return;
+      const dx = e.clientX - this._dragStartX;
+      const dy = e.clientY - this._dragStartY;
+      if (Math.hypot(dx, dy) > 2) this._dragMoved = true;
+      this.panX = this._dragOrigPanX + dx;
+      this.panY = this._dragOrigPanY + dy;
+      this._clampPan();
+      this.baseDirty = true;
+      if (this.paused) this._renderFrame(performance.now(), 0);
+    }
+
+    _onWindowMouseUp() {
+      if (!this.isDragging) return;
+      this.isDragging = false;
+      this.canvas.style.cursor = this.zoom > 1 ? "grab" : "default";
     }
 
     _resize() {
@@ -181,6 +325,8 @@
       if (!parent) return;
       const rect = parent.getBoundingClientRect();
       if (rect.width < 40) return;
+      const prevW = this.width || rect.width;
+      const prevH = this.height || rect.height;
       this.width = Math.round(rect.width);
       this.height = Math.round(Math.max(320, Math.min(520, rect.width * 0.45)));
       this.dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -192,6 +338,11 @@
 
       this.baseCanvas.width = this.canvas.width;
       this.baseCanvas.height = this.canvas.height;
+      if (this.zoom > 1 && prevW > 0 && prevH > 0) {
+        this.panX = (this.panX / prevW) * this.width;
+        this.panY = (this.panY / prevH) * this.height;
+        this._clampPan();
+      }
       this.baseDirty = true;
       this._recomputeProjected();
       if (this.paused) this._renderFrame(performance.now(), 0);
@@ -319,15 +470,20 @@
       ctx.save();
       ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 
-      // Deep ocean backdrop + subtle radial highlight
+      // Deep ocean backdrop + subtle radial highlight (fills screen before world transform)
       const bgGrad = ctx.createRadialGradient(w * 0.5, h * 0.44, 20, w * 0.5, h * 0.5, w * 0.65);
       bgGrad.addColorStop(0, "#0c1527");
       bgGrad.addColorStop(1, "#060a13");
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, w, h);
 
+      // Apply viewport pan & zoom for razor-sharp vector coastlines and graticule
+      ctx.translate(this.panX, this.panY);
+      ctx.scale(this.zoom, this.zoom);
+      const invZ = 1 / this.zoom;
+
       // Graticule grid
-      ctx.lineWidth = 0.75;
+      ctx.lineWidth = 0.75 * invZ;
       for (let lon = -150; lon <= 150; lon += 30) {
         const { x } = this.project(lon, 0);
         ctx.strokeStyle = lon === 0 ? "rgba(56, 189, 248, 0.12)" : "rgba(56, 189, 248, 0.055)";
@@ -363,7 +519,7 @@
 
         ctx.fillStyle = isHot ? "rgba(239, 68, 68, 0.14)" : "#132036";
         ctx.strokeStyle = isHot ? "rgba(248, 113, 113, 0.42)" : "#283e61";
-        ctx.lineWidth = isHot ? 0.95 : 0.75;
+        ctx.lineWidth = (isHot ? 0.95 : 0.75) * invZ;
 
         ctx.beginPath();
         for (const ring of feat.rings) {
@@ -413,6 +569,13 @@
 
       const list = this._projectedAttacks || [];
       const activeIp = (this.hoveredAttack && this.hoveredAttack.ip) || this.externalHighlightIp;
+      const z = this.zoom;
+      const strokeScale = 1 / Math.sqrt(z);
+
+      // 2-4. Draw arcs, comet pulses, and impact ripples in zoomed world coordinates
+      ctx.save();
+      ctx.translate(this.panX, this.panY);
+      ctx.scale(z, z);
 
       // 2. Draw static curved attack arcs
       for (const a of list) {
@@ -421,9 +584,9 @@
         ctx.moveTo(a.start.x, a.start.y);
         ctx.quadraticCurveTo(a.ctrl.x, a.ctrl.y, a.end.x, a.end.y);
         ctx.strokeStyle = isHot ? a.style.arcHot : a.style.arc;
-        ctx.lineWidth = isHot ? 2.1 : Math.min(1.8, 0.75 + Math.log10((a.hits || 1) + 1) * 0.42);
+        ctx.lineWidth = (isHot ? 2.1 : Math.min(1.8, 0.75 + Math.log10((a.hits || 1) + 1) * 0.42)) * strokeScale;
         if (a.direction === "outbound" && !isHot) {
-          ctx.setLineDash([4, 4]);
+          ctx.setLineDash([4 / z, 4 / z]);
         } else {
           ctx.setLineDash([]);
         }
@@ -464,7 +627,7 @@
           ctx.lineTo(p1.x, p1.y);
           ctx.strokeStyle = a.style.head;
           ctx.globalAlpha = alpha;
-          ctx.lineWidth = 1.2 + ((s + 1) / steps) * 1.6;
+          ctx.lineWidth = (1.2 + ((s + 1) / steps) * 1.6) * strokeScale;
           ctx.stroke();
         }
         ctx.globalAlpha = 1;
@@ -472,13 +635,13 @@
         // Bright glowing comet head
         const head = this._bezierPoint(a.start, a.ctrl, a.end, p.t);
         ctx.beginPath();
-        ctx.arc(head.x, head.y, 4.6, 0, Math.PI * 2);
+        ctx.arc(head.x, head.y, 4.6 / z, 0, Math.PI * 2);
         ctx.fillStyle = a.style.head;
         ctx.globalAlpha = 0.28;
         ctx.fill();
 
         ctx.beginPath();
-        ctx.arc(head.x, head.y, 2.1, 0, Math.PI * 2);
+        ctx.arc(head.x, head.y, 2.1 / z, 0, Math.PI * 2);
         ctx.fillStyle = "#ffffff";
         ctx.globalAlpha = 0.95;
         ctx.fill();
@@ -495,19 +658,21 @@
         }
         const prog = rp.age / rp.maxAge;
         ctx.beginPath();
-        ctx.arc(rp.x, rp.y, 4 + prog * 18, 0, Math.PI * 2);
+        ctx.arc(rp.x, rp.y, (4 + prog * 18) / z, 0, Math.PI * 2);
         ctx.strokeStyle = rp.color;
         ctx.globalAlpha = (1 - prog) * 0.55;
-        ctx.lineWidth = 1.4;
+        ctx.lineWidth = 1.4 / z;
         ctx.stroke();
         ctx.globalAlpha = 1;
       }
+      ctx.restore();
 
-      // 5. Attack origin dots
+      // 5. Attack origin dots (drawn in crisp unscaled screen space)
       const pulse = 0.5 + 0.5 * Math.sin(now / 420);
       for (const a of list) {
         const isHot = activeIp && a.ip === activeIp;
-        const pt = a.originPt;
+        const pt = this.worldToScreen(a.originPt);
+        if (pt.x < -20 || pt.x > w + 20 || pt.y < -20 || pt.y > h + 20) continue;
         const r = isHot ? a.radius + 2.2 : a.radius;
 
         // Soft outer halo
@@ -532,51 +697,53 @@
         ctx.globalAlpha = 1;
       }
 
-      // 6. Your Home / Flint 3 Beacon
+      // 6. Your Home / Flint 3 Beacon (screen space so label stays razor sharp)
       if (this._homePt) {
-        const hp = this._homePt;
-        const sonar = (now % 2400) / 2400;
+        const hp = this.worldToScreen(this._homePt);
+        if (hp.x >= -40 && hp.x <= w + 40 && hp.y >= -40 && hp.y <= h + 40) {
+          const sonar = (now % 2400) / 2400;
 
-        // Radar ring
-        ctx.beginPath();
-        ctx.arc(hp.x, hp.y, 6 + sonar * 24, 0, Math.PI * 2);
-        ctx.strokeStyle = "#22c55e";
-        ctx.globalAlpha = (1 - sonar) * 0.55;
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
+          // Radar ring
+          ctx.beginPath();
+          ctx.arc(hp.x, hp.y, 6 + sonar * 24, 0, Math.PI * 2);
+          ctx.strokeStyle = "#22c55e";
+          ctx.globalAlpha = (1 - sonar) * 0.55;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
 
-        // Halo
-        ctx.beginPath();
-        ctx.arc(hp.x, hp.y, this.hoveredHome ? 12 : 9.5, 0, Math.PI * 2);
-        ctx.fillStyle = "rgba(34, 197, 94, 0.24)";
-        ctx.globalAlpha = 1;
-        ctx.fill();
+          // Halo
+          ctx.beginPath();
+          ctx.arc(hp.x, hp.y, this.hoveredHome ? 12 : 9.5, 0, Math.PI * 2);
+          ctx.fillStyle = "rgba(34, 197, 94, 0.24)";
+          ctx.globalAlpha = 1;
+          ctx.fill();
 
-        // Center dot
-        ctx.beginPath();
-        ctx.arc(hp.x, hp.y, 4.6, 0, Math.PI * 2);
-        ctx.fillStyle = "#22c55e";
-        ctx.fill();
-        ctx.lineWidth = 1.8;
-        ctx.strokeStyle = "#ecfdf5";
-        ctx.stroke();
+          // Center dot
+          ctx.beginPath();
+          ctx.arc(hp.x, hp.y, 4.6, 0, Math.PI * 2);
+          ctx.fillStyle = "#22c55e";
+          ctx.fill();
+          ctx.lineWidth = 1.8;
+          ctx.strokeStyle = "#ecfdf5";
+          ctx.stroke();
 
-        // Label badge next to home marker
-        const homeLabel = (this.home && this.home.label) ? `Flint 3 · ${this.home.label}` : "Flint 3 (Home)";
-        ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "Inter", sans-serif';
-        const tw = ctx.measureText(homeLabel).width;
-        const bx = hp.x + 12 + tw + 12 > w ? hp.x - tw - 22 : hp.x + 11;
-        const by = Math.max(10, Math.min(h - 24, hp.y - 10));
+          // Label badge next to home marker
+          const homeLabel = (this.home && this.home.label) ? `Flint 3 · ${this.home.label}` : "Flint 3 (Home)";
+          ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "Inter", sans-serif';
+          const tw = ctx.measureText(homeLabel).width;
+          const bx = hp.x + 12 + tw + 12 > w ? hp.x - tw - 22 : hp.x + 11;
+          const by = Math.max(10, Math.min(h - 24, hp.y - 10));
 
-        ctx.fillStyle = "rgba(11, 16, 27, 0.86)";
-        ctx.strokeStyle = "rgba(34, 197, 94, 0.55)";
-        ctx.lineWidth = 1;
-        this._roundRect(ctx, bx, by, tw + 12, 20, 6);
-        ctx.fill();
-        ctx.stroke();
+          ctx.fillStyle = "rgba(11, 16, 27, 0.86)";
+          ctx.strokeStyle = "rgba(34, 197, 94, 0.55)";
+          ctx.lineWidth = 1;
+          this._roundRect(ctx, bx, by, tw + 12, 20, 6);
+          ctx.fill();
+          ctx.stroke();
 
-        ctx.fillStyle = "#86efac";
-        ctx.fillText(homeLabel, bx + 6, by + 13.5);
+          ctx.fillStyle = "#86efac";
+          ctx.fillText(homeLabel, bx + 6, by + 13.5);
+        }
       }
 
       ctx.restore();
@@ -593,25 +760,30 @@
     }
 
     _onMouseMove(e) {
+      if (this.isDragging) return;
       const rect = this.canvas.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
 
-      // Check home marker first
-      if (this._homePt && Math.hypot(mx - this._homePt.x, my - this._homePt.y) <= 13) {
-        this.hoveredHome = true;
-        this.hoveredAttack = null;
-        this.canvas.style.cursor = "pointer";
-        this._showHomeTooltip(mx, my);
-        return;
+      // Check home marker first (in screen space)
+      if (this._homePt) {
+        const hp = this.worldToScreen(this._homePt);
+        if (Math.hypot(mx - hp.x, my - hp.y) <= 13) {
+          this.hoveredHome = true;
+          this.hoveredAttack = null;
+          this.canvas.style.cursor = "pointer";
+          this._showHomeTooltip(mx, my);
+          return;
+        }
       }
       this.hoveredHome = false;
 
-      // Find nearest attack origin node within 14px
+      // Find nearest attack origin node within 14px in screen space
       let nearest = null;
       let bestDist = 14;
       for (const a of this._projectedAttacks || []) {
-        const d = Math.hypot(mx - a.originPt.x, my - a.originPt.y);
+        const pt = this.worldToScreen(a.originPt);
+        const d = Math.hypot(mx - pt.x, my - pt.y);
         if (d < bestDist) {
           bestDist = d;
           nearest = a;
@@ -619,7 +791,7 @@
       }
 
       this.hoveredAttack = nearest;
-      this.canvas.style.cursor = nearest ? "pointer" : "default";
+      this.canvas.style.cursor = nearest ? "pointer" : (this.zoom > 1 ? "grab" : "default");
       if (nearest) {
         this._showAttackTooltip(nearest, mx, my);
       } else {
@@ -659,6 +831,9 @@
       const ports = (a.ports || []).length ? a.ports.slice(0, 6).join(", ") : "—";
       const feeds = (a.feeds || []).length ? a.feeds.join(", ") : "";
       const lan = (a.lan_devices || []).length ? a.lan_devices.join(", ") : "";
+      const fmtDt = window.fmtDateTime || (s => String(s || "—"));
+      const lastSeen = a.last_ts ? fmtDt(a.last_ts) : "";
+      const firstSeen = (a.first_ts && a.first_ts !== a.last_ts) ? fmtDt(a.first_ts) : "";
       this.tooltip.innerHTML = `
         <div class="map-tip-title">
           <code>${escFn(a.ip)}</code>
@@ -667,6 +842,8 @@
         <div class="map-tip-row"><span>Origin</span><strong>${escFn(loc)}</strong></div>
         ${a.isp ? `<div class="map-tip-row"><span>ISP / Org</span><span>${escFn(a.isp)}</span></div>` : ""}
         <div class="map-tip-row"><span>Blocked Hits</span><strong>${(a.hits || 0).toLocaleString()}</strong></div>
+        ${lastSeen ? `<div class="map-tip-row"><span>Last Seen</span><code>${escFn(lastSeen)}</code></div>` : ""}
+        ${firstSeen ? `<div class="map-tip-row"><span>First Seen</span><code>${escFn(firstSeen)}</code></div>` : ""}
         <div class="map-tip-row"><span>Target Ports</span><code>${escFn(ports)}</code></div>
         ${lan ? `<div class="map-tip-row"><span>LAN Device</span><span>${escFn(lan)}</span></div>` : ""}
         ${feeds ? `<div class="map-tip-row"><span>Threat Feed</span><span>${escFn(feeds)}</span></div>` : ""}
