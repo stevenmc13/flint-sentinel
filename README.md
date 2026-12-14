@@ -9,7 +9,7 @@ A lightweight home-network security monitor, per-device DNS/URL filter controlle
 - **Devices & Per-Device Timeline:** Automatic offline IEEE OUI vendor lookup, Randomized/Private MAC detection, Watchlist group with heightened IDS thresholds, slide-over **Device Inspector** (DNS, Live Connections, Alerts, Syslog + CSV/JSON timeline export), one-click `nftables` MAC quarantine, and **automatic host self-protection** (`This Host` cannot be quarantined or locked out).
 - **VPN Policy Manager (with Forced Tunnel Teardown):** Global Allow-by-Default or Deny-by-Default (Allowlist) modes, per-device VPN blocking (WireGuard, OpenVPN, IPSec/IKEv2, L2TP, PPTP, WARP, Tailscale, SSL/DTLS 443, and dynamic-port UDP tunnels like Surfshark), immediate `conntrack -D` flow termination + TCP RST / ICMP Reject rules, automatic ongoing tunnel re-enforcement, and AdGuard Home VPN provider domain blocking.
 - **Firewall Policy, Scheduled Curfews & Full Ruleset Viewer:**
-  - Plain-English OpenWrt `fw4` custom rule builder (`fs_rule_*`, validated via `fw4 check`, reboot-persistent) and quick security templates.
+  - Plain-English OpenWrt `fw4` custom rule builder (`fs_rule_*`, validated via `fw4 check`, reboot-persistent) with multi-device source selection, in-place rule editing, drag-and-drop priority reordering, live `fw4` packet/byte hit counters, and quick security templates.
   - **Scheduled Internet Curfews** (`fs_sched_*`) with School Night / Weekend presets running natively in the Flint 3 kernel even when your host computer is asleep.
   - Per-device **Router Admin Access Lockout** (with automatic host self-protection).
   - **Full Flint 3 Firewall Ruleset Viewer** supporting live `nftables` (Compact Sets or Full + Set Elements) and persistent `/etc/config/firewall` with table pills, context-preserving line search, and Copy.
@@ -60,5 +60,6 @@ A lightweight home-network security monitor, per-device DNS/URL filter controlle
 ## Documentation
 
 - [Architecture & Persistence Model](docs/architecture.md)
+- [Remote Server Operations & Upgrade Guide](docs/remote-operations.md)
 - [Troubleshooting & Operational Notes](docs/troubleshooting.md)
 - [Flint 3 Security Hardening Checklist](docs/hardening-checklist.md)
