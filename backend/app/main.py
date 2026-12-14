@@ -421,6 +421,7 @@ class CustomFirewallRulePayload(BaseModel):
     dest_ip: str = ""
     dest_port: str = ""
     log: bool = True
+    enabled: bool | None = None
 
 
 class ReorderFirewallRulesPayload(BaseModel):
@@ -1392,8 +1393,7 @@ async def get_firewall_ruleset(source: str = Query("nft_compact")) -> dict[str, 
     return res
 
 
-@app.post("/api/firewall/rules")
-async def create_firewall_rule(body: CustomFirewallRulePayload) -> dict[str, Any]:
+async def _extract_and_guard_custom_rule_macs(body: CustomFirewallRulePayload) -> list[str]:
     all_macs: list[str] = []
     for raw_m in ([body.src_mac] if body.src_mac.strip() else []) + list(body.src_macs or []):
         for part in re.split(r"[\s,]+", (raw_m or "").strip()):
@@ -1419,6 +1419,12 @@ async def create_firewall_rule(body: CustomFirewallRulePayload) -> dict[str, Any
                     status_code=400,
                     detail="Self-protection: cannot create a router-blocking rule targeting the host running Flint Sentinel.",
                 )
+    return all_macs
+
+
+@app.post("/api/firewall/rules")
+async def create_firewall_rule(body: CustomFirewallRulePayload) -> dict[str, Any]:
+    all_macs = await _extract_and_guard_custom_rule_macs(body)
     section_id = f"fs_rule_{secrets.token_hex(4)}"
     try:
         fw = await state.ssh.create_custom_firewall_rule(
@@ -1433,7 +1439,32 @@ async def create_firewall_rule(body: CustomFirewallRulePayload) -> dict[str, Any
             dest_ip=body.dest_ip,
             dest_port=body.dest_port,
             log=body.log,
-            enabled=True,
+            enabled=True if body.enabled is None else body.enabled,
+        )
+        return {"ok": True, "section_id": section_id, **fw}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.put("/api/firewall/rules/{section_id}")
+async def update_firewall_rule(section_id: str, body: CustomFirewallRulePayload) -> dict[str, Any]:
+    all_macs = await _extract_and_guard_custom_rule_macs(body)
+    try:
+        fw = await state.ssh.update_custom_firewall_rule(
+            section_id=section_id,
+            name=body.name,
+            src=body.src,
+            dest=body.dest,
+            target=body.target,
+            proto=body.proto,
+            src_ip=body.src_ip,
+            src_macs=all_macs,
+            dest_ip=body.dest_ip,
+            dest_port=body.dest_port,
+            log=body.log,
+            enabled=body.enabled,
         )
         return {"ok": True, "section_id": section_id, **fw}
     except ValueError as exc:

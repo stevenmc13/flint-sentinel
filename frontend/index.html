@@ -310,11 +310,11 @@
 
       <!-- FIREWALL POLICY TAB -->
       <section id="tab-firewall" class="tab-panel">
-        <div class="card" style="margin-bottom: 1rem;">
+        <div id="fwr-builder-card" class="card" style="margin-bottom: 1rem;">
           <div class="card-header">
             <div>
-              <h3>Create Custom Firewall Rule (OpenWrt fw4)</h3>
-              <span class="muted-text small">Validated with <code>fw4 check</code> before applying and persisted across router reboots. Stock GL.iNet rules are never modified.</span>
+              <h3 id="fwr-form-title">Create Custom Firewall Rule (OpenWrt fw4)</h3>
+              <span id="fwr-form-subtitle" class="muted-text small">Validated with <code>fw4 check</code> before applying and persisted across router reboots. Stock GL.iNet rules are never modified.</span>
             </div>
           </div>
 
@@ -381,7 +381,10 @@
             </div>
             <div class="profile-actions">
               <label class="checkbox-label"><input id="fwr-log" type="checkbox" checked /> Log matched packets to Syslog</label>
-              <button type="submit" class="btn-ok">Add Firewall Rule to Flint 3</button>
+              <div class="filters">
+                <button id="fwr-cancel-edit-btn" type="button" class="btn-secondary hidden" onclick="cancelEditCustomFwRule()">Cancel Edit</button>
+                <button id="fwr-submit-btn" type="submit" class="btn-ok">Add Firewall Rule to Flint 3</button>
+              </div>
             </div>
           </form>
         </div>
@@ -456,6 +459,7 @@
                   <th>Target</th>
                   <th>Window</th>
                   <th>Days</th>
+                  <th>Hits</th>
                   <th>Manage</th>
                 </tr>
               </thead>
@@ -470,6 +474,9 @@
               <h3>Flint Sentinel Managed Firewall Rules</h3>
               <span class="muted-text small">Custom <code>fs_rule_*</code> rules evaluated top-to-bottom on your Flint 3 (first match wins). Grab and drag any rule (or use ▲/▼) to change priority.</span>
             </div>
+            <div class="filters">
+              <button type="button" class="btn-secondary" onclick="refreshFirewallRuleHits()">↻ Refresh Hits</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table>
@@ -482,6 +489,7 @@
                   <th>Destination</th>
                   <th>Proto / Ports</th>
                   <th>Action</th>
+                  <th>Hits</th>
                   <th>Manage</th>
                 </tr>
               </thead>

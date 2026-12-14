@@ -998,14 +998,45 @@ class RouterSSHClient:
                 cmds.append(f"uci reorder firewall.{sec}={target_pos}")
         return cmds
 
+    FW4_COUNTER_RE = re.compile(
+        r'\bcounter\s+packets\s+(?P<packets>\d+)\s+bytes\s+(?P<bytes>\d+)\b.*?\bcomment\s+"(?P<comment>(?:\\.|[^"\\])*)"'
+    )
+
+    @classmethod
+    def parse_fw4_rule_counters(cls, nft_raw: str) -> dict[str, dict[str, int]]:
+        """Parse `nft list table inet fw4` packet/byte hit counters keyed by OpenWrt rule name."""
+        totals: dict[str, dict[str, int]] = {}
+        for line in (nft_raw or "").splitlines():
+            m = cls.FW4_COUNTER_RE.search(line)
+            if not m:
+                continue
+            comment = m.group("comment").replace('\\"', '"').strip()
+            if comment.startswith("!fw4:"):
+                comment = comment[5:].strip()
+            if not comment:
+                continue
+            entry = totals.setdefault(comment, {"packets": 0, "bytes": 0})
+            entry["packets"] += int(m.group("packets"))
+            entry["bytes"] += int(m.group("bytes"))
+        return totals
+
     async def get_firewall_overview(self) -> dict[str, Any]:
-        """Read OpenWrt fw4 zones, custom rules (fs_rule_*), curfews (fs_sched_*), and system rules."""
+        """Read OpenWrt fw4 zones, custom rules (fs_rule_*), curfews (fs_sched_*), system rules, and live hit counters."""
         try:
-            raw = await self.run("uci show firewall 2>/dev/null || true", timeout=12)
+            raw = await self.run(
+                "uci show firewall 2>/dev/null || true; echo '===FS_NFT_FW4==='; nft list table inet fw4 2>/dev/null || true",
+                timeout=12,
+            )
         except Exception as exc:
             return {"ok": False, "error": str(exc), "zones": [], "custom_rules": [], "scheduled_rules": [], "system_rules": []}
 
-        order, sections = self._parse_uci_firewall_sections(raw)
+        if "===FS_NFT_FW4===" in raw:
+            uci_raw, nft_raw = raw.split("===FS_NFT_FW4===", 1)
+        else:
+            uci_raw, nft_raw = raw, ""
+
+        order, sections = self._parse_uci_firewall_sections(uci_raw)
+        counters = self.parse_fw4_rule_counters(nft_raw)
 
         zones: list[dict[str, Any]] = []
         custom_rules: list[dict[str, Any]] = []
@@ -1030,10 +1061,12 @@ class RouterSSHClient:
             elif stype in ("rule", "redirect"):
                 raw_mac_tokens = s.get("_list_src_mac") or ([] if not s.get("src_mac") else s["src_mac"].split())
                 src_macs = [m.lower() for m in raw_mac_tokens if MAC_RE.match(m.strip())]
+                rule_name = s.get("name", sec)
+                hit = counters.get(rule_name) or {"packets": 0, "bytes": 0}
                 rule_obj = {
                     "id": sec,
                     "type": stype,
-                    "name": s.get("name", sec),
+                    "name": rule_name,
                     "src": s.get("src", "*"),
                     "dest": s.get("dest", "router" if stype == "rule" else ""),
                     "src_ip": s.get("src_ip", ""),
@@ -1048,6 +1081,8 @@ class RouterSSHClient:
                     "weekdays": s.get("weekdays", ""),
                     "log": s.get("log", "0") == "1",
                     "enabled": s.get("enabled", "1") != "0",
+                    "hit_packets": hit["packets"],
+                    "hit_bytes": hit["bytes"],
                 }
                 if sec.startswith("fs_sched_"):
                     scheduled_rules.append(rule_obj)
@@ -1078,6 +1113,38 @@ class RouterSSHClient:
 
     async def create_custom_firewall_rule(self, **kwargs: Any) -> dict[str, Any]:
         cmds = self.build_custom_firewall_rule_commands(**kwargs)
+        script = (
+            "set -e; "
+            + "; ".join(cmds)
+            + "; if fw4 check >/dev/null 2>&1; then "
+            + "uci commit firewall; /etc/init.d/firewall reload; "
+            + "else uci revert firewall; echo 'fw4 validation failed, reverted rule' >&2; exit 1; fi"
+        )
+        await self.run(script, timeout=20)
+        return await self.get_firewall_overview()
+
+    async def update_custom_firewall_rule(
+        self,
+        *,
+        section_id: str,
+        enabled: bool | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Amend an existing managed `fs_rule_*` in place while preserving its exact UCI priority order."""
+        if not re.match(r"^fs_rule_[a-z0-9]{4,16}$", section_id):
+            raise ValueError("Only Flint-Sentinel managed custom rules (fs_rule_*) can be edited here")
+        raw = await self.run("uci show firewall 2>/dev/null || true", timeout=12)
+        order, sections = self._parse_uci_firewall_sections(raw)
+        if section_id not in order:
+            raise ValueError(f"Firewall rule '{section_id}' not found on Flint 3")
+        orig_pos = order.index(section_id)
+        keep_enabled = (sections[section_id].get("enabled", "1") != "0") if enabled is None else bool(enabled)
+        cmds = self.build_custom_firewall_rule_commands(
+            section_id=section_id,
+            enabled=keep_enabled,
+            **kwargs,
+        )
+        cmds.append(f"uci reorder firewall.{section_id}={orig_pos}")
         script = (
             "set -e; "
             + "; ".join(cmds)

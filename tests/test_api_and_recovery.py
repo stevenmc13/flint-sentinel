@@ -123,6 +123,27 @@ class FakeRouterSSH(RouterSSHClient):
         self.custom_rules_live = [by_id[rid] for rid in rule_ids]
         return {"ok": True, "zones": [], "custom_rules": list(self.custom_rules_live), "scheduled_rules": [], "system_rules": []}
 
+    async def update_custom_firewall_rule(self, *, section_id: str, enabled: bool | None = None, **kwargs) -> dict:
+        idx = next((i for i, r in enumerate(self.custom_rules_live) if r["id"] == section_id), -1)
+        if idx < 0:
+            raise ValueError(f"Firewall rule '{section_id}' not found")
+        keep_enabled = self.custom_rules_live[idx]["enabled"] if enabled is None else bool(enabled)
+        self.build_custom_firewall_rule_commands(section_id=section_id, enabled=keep_enabled, **kwargs)
+        macs = list(kwargs.get("src_macs") or [])
+        self.custom_rules_live[idx] = {
+            "id": section_id,
+            "name": f"FS: {kwargs['name']}",
+            "src": kwargs["src"],
+            "dest": kwargs["dest"],
+            "target": kwargs["target"],
+            "proto": kwargs.get("proto", "tcp udp"),
+            "src_mac": " ".join(macs),
+            "src_macs": macs,
+            "dest_port": kwargs.get("dest_port", ""),
+            "enabled": keep_enabled,
+        }
+        return {"ok": True, "zones": [], "custom_rules": list(self.custom_rules_live), "scheduled_rules": [], "system_rules": []}
+
 
 class FakeThreatIntel:
     def match_ip(self, ip: str) -> list[str]:
@@ -488,6 +509,38 @@ class TestAPIAndRecovery(unittest.IsolatedAsyncioTestCase):
             r_ord = await client.post("/api/firewall/rules/reorder", json={"rule_ids": [id2, id1]})
             self.assertEqual(r_ord.status_code, 200)
             self.assertEqual([r["id"] for r in r_ord.json()["custom_rules"]], [id2, id1])
+
+            # Amend rule 2 in place (adds a 3rd laptop MAC and preserves position #1 above rule 1!)
+            r_upd = await client.put(
+                f"/api/firewall/rules/{id2}",
+                json={
+                    "name": "Allow 3 Laptops SSH",
+                    "src": "lan",
+                    "dest": "wan",
+                    "target": "ACCEPT",
+                    "proto": "tcp",
+                    "dest_port": "22",
+                    "src_macs": [host_mac, "aa:bb:cc:dd:ee:99", "aa:bb:cc:dd:ee:88"],
+                },
+            )
+            self.assertEqual(r_upd.status_code, 200)
+            updated_rules = r_upd.json()["custom_rules"]
+            self.assertEqual([r["id"] for r in updated_rules], [id2, id1])
+            self.assertEqual(updated_rules[0]["name"], "FS: Allow 3 Laptops SSH")
+            self.assertEqual(len(updated_rules[0]["src_macs"]), 3)
+
+            # Self-protection also blocks amending a rule into a router lockout of the Sentinel host
+            r_upd_self = await client.put(
+                f"/api/firewall/rules/{id2}",
+                json={
+                    "name": "Bad Amend",
+                    "src": "lan",
+                    "dest": "router",
+                    "target": "REJECT",
+                    "src_macs": [host_mac],
+                },
+            )
+            self.assertEqual(r_upd_self.status_code, 400)
 
             # Invalid reorder returns 400
             r_bad = await client.post("/api/firewall/rules/reorder", json={"rule_ids": [id2]})

@@ -181,6 +181,21 @@ class TestRouterSSH(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             RouterSSHClient.build_reorder_custom_rules_commands(all_secs, ["fs_sched_9999aaaa"])
 
+    def test_parse_fw4_rule_counters(self) -> None:
+        sample_fw4 = """table inet fw4 {
+\tchain forward_lan {
+\t\tmeta nfproto ipv4 tcp dport 22 ether saddr { 7a:6c:50:9c:95:05, aa:bb:cc:dd:ee:02 } counter packets 14 bytes 2048 log prefix "FS: Allow Laptops SSH: " jump accept_to_wan comment "!fw4: FS: Allow Laptops SSH"
+\t\tmeta nfproto ipv4 tcp dport 6881-6889 counter packets 3 bytes 180 jump reject_to_wan comment "!fw4: FS: Block BitTorrent Ports (6881-6889)"
+\t\tmeta nfproto ipv4 udp dport 6881-6889 counter packets 7 bytes 420 jump reject_to_wan comment "!fw4: FS: Block BitTorrent Ports (6881-6889)"
+\t\tmeta nfproto ipv4 tcp dport 22 counter packets 0 bytes 0 jump reject_to_wan comment "!fw4: FS: Block Outbound SSH (Port 22)"
+\t}
+}"""
+        counters = RouterSSHClient.parse_fw4_rule_counters(sample_fw4)
+        self.assertEqual(counters["FS: Allow Laptops SSH"], {"packets": 14, "bytes": 2048})
+        # Multi-protocol rule sums tcp + udp counters
+        self.assertEqual(counters["FS: Block BitTorrent Ports (6881-6889)"], {"packets": 10, "bytes": 600})
+        self.assertEqual(counters["FS: Block Outbound SSH (Port 22)"], {"packets": 0, "bytes": 0})
+
     def test_scheduled_curfew_commands_and_validation(self) -> None:
         cmds = RouterSSHClient.build_scheduled_curfew_commands(
             section_id="fs_sched_1234abcd",

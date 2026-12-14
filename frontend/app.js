@@ -783,6 +783,8 @@ function renderFirewallAdminTable() {
 let selectedFwRuleMacs = [];
 let draggedFwRuleId = null;
 let fwRuleReordering = false;
+let editingFwRuleId = null;
+let editingFwRuleSrcIp = "";
 
 function renderSelectedFwRuleDevices() {
   const chipsEl = document.getElementById("fwr-src-devices-chips");
@@ -859,6 +861,102 @@ window.moveCustomFwRule = (ruleId, delta) => {
   saveCustomFwRuleOrder(ids);
 };
 
+function formatHitBytes(bytes) {
+  const b = Number(bytes) || 0;
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function renderRuleHitsCell(r) {
+  if (!r.enabled) return `<div class="rule-hits-wrap"><span class="muted-text small" title="Rule is paused">—</span></div>`;
+  const pkts = Number(r.hit_packets) || 0;
+  const bytes = Number(r.hit_bytes) || 0;
+  if (pkts <= 0) return `<div class="rule-hits-wrap"><span class="muted-text small">0</span></div>`;
+  const cls = r.target === "ACCEPT" ? "ok" : "warn";
+  return `<div class="rule-hits-wrap"><span class="pill ${cls}" title="${pkts.toLocaleString()} packets / ${bytes.toLocaleString()} bytes matched since last fw4 reload">${pkts.toLocaleString()} pkts</span><span class="rule-hits-bytes">${esc(formatHitBytes(bytes))}</span></div>`;
+}
+
+function setFwRuleEditMode(rule) {
+  const card = document.getElementById("fwr-builder-card");
+  const titleEl = document.getElementById("fwr-form-title");
+  const subEl = document.getElementById("fwr-form-subtitle");
+  const submitBtn = document.getElementById("fwr-submit-btn");
+  const cancelBtn = document.getElementById("fwr-cancel-edit-btn");
+
+  if (!rule) {
+    editingFwRuleId = null;
+    editingFwRuleSrcIp = "";
+    if (card) card.classList.remove("card-editing");
+    if (titleEl) titleEl.textContent = "Create Custom Firewall Rule (OpenWrt fw4)";
+    if (subEl) subEl.innerHTML = `Validated with <code>fw4 check</code> before applying and persisted across router reboots. Stock GL.iNet rules are never modified.`;
+    if (submitBtn) submitBtn.textContent = "Add Firewall Rule to Flint 3";
+    if (cancelBtn) cancelBtn.classList.add("hidden");
+    return;
+  }
+
+  editingFwRuleId = rule.id;
+  editingFwRuleSrcIp = rule.src_ip || "";
+  const cleanName = (rule.name || "").replace(/^FS:\s*/, "");
+  document.getElementById("fwr-name").value = cleanName;
+  document.getElementById("fwr-target").value = (rule.target || "REJECT").toUpperCase();
+  document.getElementById("fwr-src").value = (rule.src || "lan").toLowerCase();
+  document.getElementById("fwr-dest").value = (rule.dest || "router").toLowerCase() || "router";
+  document.getElementById("fwr-proto").value = (rule.proto || "tcp udp").toLowerCase();
+  document.getElementById("fwr-ports").value = rule.dest_port || "";
+  document.getElementById("fwr-dest-ip").value = rule.dest_ip || "";
+  document.getElementById("fwr-log").checked = !!rule.log;
+
+  const macList = (Array.isArray(rule.src_macs) && rule.src_macs.length)
+    ? rule.src_macs
+    : (rule.src_mac ? rule.src_mac.split(/\s+/).filter(Boolean) : []);
+  selectedFwRuleMacs = macList.map(m => m.toLowerCase());
+  renderSelectedFwRuleDevices();
+
+  if (card) card.classList.add("card-editing");
+  if (titleEl) titleEl.textContent = `Edit Custom Firewall Rule — ${cleanName}`;
+  if (subEl) subEl.innerHTML = `Amending <code>${esc(rule.id)}</code> in place. Priority order and Active/Paused status are preserved.`;
+  if (submitBtn) submitBtn.textContent = "Save Rule Changes";
+  if (cancelBtn) cancelBtn.classList.remove("hidden");
+}
+
+window.editCustomFwRule = (sectionId) => {
+  if (!cachedFwRulesData) return;
+  const rule = (cachedFwRulesData.custom_rules || []).find(r => r.id === sectionId);
+  if (!rule) return;
+  setFwRuleEditMode(rule);
+  renderFirewallRulesPage(cachedFwRulesData);
+  const card = document.getElementById("fwr-builder-card");
+  if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+  showToast(`Editing "${(rule.name || "").replace(/^FS:\s*/, "")}" — adjust fields and click Save Rule Changes`);
+};
+
+window.cancelEditCustomFwRule = (silent = false) => {
+  setFwRuleEditMode(null);
+  selectedFwRuleMacs = [];
+  document.getElementById("fwr-name").value = "";
+  document.getElementById("fwr-target").value = "REJECT";
+  document.getElementById("fwr-src").value = "lan";
+  document.getElementById("fwr-dest").value = "wan";
+  document.getElementById("fwr-proto").value = "tcp udp";
+  document.getElementById("fwr-ports").value = "";
+  document.getElementById("fwr-dest-ip").value = "";
+  document.getElementById("fwr-log").checked = true;
+  renderSelectedFwRuleDevices();
+  if (cachedFwRulesData) renderFirewallRulesPage(cachedFwRulesData);
+  if (!silent) showToast("Cancelled editing rule");
+};
+
+window.refreshFirewallRuleHits = async () => {
+  try {
+    await loadFirewallRulesPage();
+    showToast("Firewall rule hit counters refreshed");
+  } catch (err) {
+    showToast(`Error: ${err.message}`);
+  }
+};
+
 function renderFirewallRulesPage(data) {
   cachedFwRulesData = data;
 
@@ -891,7 +989,7 @@ function renderFirewallRulesPage(data) {
   if (schedTbody) {
     const schedules = data.scheduled_rules || [];
     if (!schedules.length) {
-      schedTbody.innerHTML = `<tr><td colspan="6" class="muted-text">No scheduled curfews yet. Pick a preset or device above to create one.</td></tr>`;
+      schedTbody.innerHTML = `<tr><td colspan="7" class="muted-text">No scheduled curfews yet. Pick a preset or device above to create one.</td></tr>`;
     } else {
       schedTbody.innerHTML = schedules.map(r => {
         const mac = (r.src_mac || "").toLowerCase();
@@ -910,9 +1008,12 @@ function renderFirewallRulesPage(data) {
             <td><code>${esc(targetLabel)}</code></td>
             <td><code>${esc(startShort)} → ${esc(stopShort)}</code></td>
             <td>${esc(r.weekdays || "Every day")}</td>
-            <td style="display:flex; gap:0.35rem;">
-              <button class="btn-secondary" onclick="toggleCustomFwRule('${esc(r.id)}', ${!r.enabled})">${r.enabled ? "Pause" : "Enable"}</button>
-              <button class="btn-danger" onclick="deleteCustomFwRule('${escJsAttr(r.id)}', '${escJsAttr(cleanName)}')">Delete</button>
+            <td>${renderRuleHitsCell(r)}</td>
+            <td>
+              <div class="rule-actions">
+                <button class="btn-secondary" onclick="toggleCustomFwRule('${esc(r.id)}', ${!r.enabled})">${r.enabled ? "Pause" : "Enable"}</button>
+                <button class="btn-danger" onclick="deleteCustomFwRule('${escJsAttr(r.id)}', '${escJsAttr(cleanName)}')">Delete</button>
+              </div>
             </td>
           </tr>
         `;
@@ -924,7 +1025,7 @@ function renderFirewallRulesPage(data) {
   const customTbody = document.getElementById("fwr-custom-tbody");
   const custom = data.custom_rules || [];
   if (!custom.length) {
-    customTbody.innerHTML = `<tr><td colspan="8" class="muted-text">No custom Flint Sentinel firewall rules yet. Use a Quick Template or the form above to add one.</td></tr>`;
+    customTbody.innerHTML = `<tr><td colspan="9" class="muted-text">No custom Flint Sentinel firewall rules yet. Use a Quick Template or the form above to add one.</td></tr>`;
   } else {
     customTbody.innerHTML = custom.map((r, idx) => {
       const macList = (Array.isArray(r.src_macs) && r.src_macs.length)
@@ -947,8 +1048,9 @@ function renderFirewallRulesPage(data) {
       const actCls = r.target === "ACCEPT" ? "ok" : "danger";
       const isFirst = idx === 0;
       const isLast = idx === custom.length - 1;
+      const isEditingRow = editingFwRuleId && editingFwRuleId === r.id;
       return `
-        <tr class="fwr-draggable-row" draggable="true" data-rule-id="${esc(r.id)}">
+        <tr class="fwr-draggable-row${isEditingRow ? " fwr-editing-row" : ""}" draggable="true" data-rule-id="${esc(r.id)}">
           <td>
             <div class="rule-order-cell">
               <span class="drag-handle" title="Grab and drag to reorder">⋮⋮</span>
@@ -963,9 +1065,13 @@ function renderFirewallRulesPage(data) {
           <td><code>${esc(dstDesc)}</code></td>
           <td><code>${esc(r.proto)}${r.dest_port ? ` : ${esc(r.dest_port)}` : ""}</code></td>
           <td><span class="pill ${actCls}">${esc(r.target)}</span></td>
-          <td style="display:flex; gap:0.35rem;">
-            <button class="btn-secondary" onclick="toggleCustomFwRule('${esc(r.id)}', ${!r.enabled})">${r.enabled ? "Pause" : "Enable"}</button>
-            <button class="btn-danger" onclick="deleteCustomFwRule('${escJsAttr(r.id)}', '${escJsAttr(r.name)}')">Delete</button>
+          <td>${renderRuleHitsCell(r)}</td>
+          <td>
+            <div class="rule-actions">
+              <button class="btn-secondary" onclick="editCustomFwRule('${escJsAttr(r.id)}')">Edit</button>
+              <button class="btn-secondary" onclick="toggleCustomFwRule('${esc(r.id)}', ${!r.enabled})">${r.enabled ? "Pause" : "Enable"}</button>
+              <button class="btn-danger" onclick="deleteCustomFwRule('${escJsAttr(r.id)}', '${escJsAttr(r.name)}')">Delete</button>
+            </div>
           </td>
         </tr>
       `;
@@ -1040,6 +1146,10 @@ window.deleteCustomFwRule = async (sectionId, name) => {
   if (!confirm(`Delete firewall rule "${name}" from your Flint 3?`)) return;
   try {
     const res = await api(`/api/firewall/rules/${encodeURIComponent(sectionId)}`, { method: "DELETE" });
+    if (editingFwRuleId === sectionId) {
+      setFwRuleEditMode(null);
+      selectedFwRuleMacs = [];
+    }
     renderFirewallRulesPage({ ...cachedFwRulesData, ...res });
     loadFirewallRuleset(true);
     showToast("Firewall rule deleted from Flint 3");
@@ -2015,29 +2125,36 @@ fwrCustomTbody.addEventListener("dragend", () => {
 
 document.getElementById("fwr-create-form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  showToast("Validating with fw4 check & applying firewall rule...");
+  const isEditing = !!editingFwRuleId;
+  showToast(isEditing ? "Validating with fw4 check & saving rule changes..." : "Validating with fw4 check & applying firewall rule...");
   try {
-    const res = await api("/api/firewall/rules", {
-      method: "POST",
-      body: JSON.stringify({
-        name: document.getElementById("fwr-name").value.trim(),
-        target: document.getElementById("fwr-target").value,
-        src_macs: [...selectedFwRuleMacs],
-        src: document.getElementById("fwr-src").value,
-        dest: document.getElementById("fwr-dest").value,
-        proto: document.getElementById("fwr-proto").value,
-        dest_port: document.getElementById("fwr-ports").value.trim(),
-        dest_ip: document.getElementById("fwr-dest-ip").value.trim(),
-        log: document.getElementById("fwr-log").checked,
-      }),
+    const payload = {
+      name: document.getElementById("fwr-name").value.trim(),
+      target: document.getElementById("fwr-target").value,
+      src_macs: [...selectedFwRuleMacs],
+      src_ip: isEditing ? editingFwRuleSrcIp : "",
+      src: document.getElementById("fwr-src").value,
+      dest: document.getElementById("fwr-dest").value,
+      proto: document.getElementById("fwr-proto").value,
+      dest_port: document.getElementById("fwr-ports").value.trim(),
+      dest_ip: document.getElementById("fwr-dest-ip").value.trim(),
+      log: document.getElementById("fwr-log").checked,
+    };
+    const url = isEditing
+      ? `/api/firewall/rules/${encodeURIComponent(editingFwRuleId)}`
+      : "/api/firewall/rules";
+    const res = await api(url, {
+      method: isEditing ? "PUT" : "POST",
+      body: JSON.stringify(payload),
     });
+    setFwRuleEditMode(null);
     selectedFwRuleMacs = [];
     renderFirewallRulesPage({ ...cachedFwRulesData, ...res });
     loadFirewallRuleset(true);
     document.getElementById("fwr-name").value = "";
     document.getElementById("fwr-ports").value = "";
     document.getElementById("fwr-dest-ip").value = "";
-    showToast("Firewall rule added & active on Flint 3");
+    showToast(isEditing ? "Firewall rule updated & active on Flint 3" : "Firewall rule added & active on Flint 3");
   } catch (err) {
     showToast(`Error: ${err.message}`);
   }
