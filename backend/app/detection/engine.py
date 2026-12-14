@@ -292,6 +292,19 @@ def is_private_ip(ip_str: str) -> bool:
         return False
 
 
+def is_intercepted_dns_flow(conn: dict[str, Any], router_host: str = "") -> bool:
+    """Return True if an outbound port-53 conntrack flow was DNAT-redirected to the router/AdGuard."""
+    if conn.get("dst_port") != 53:
+        return False
+    reply_src = (conn.get("reply_src_ip") or "").strip()
+    if not reply_src:
+        return False
+    if reply_src != router_host and not is_private_ip(reply_src):
+        return False
+    reply_sport = conn.get("reply_src_port")
+    return reply_sport in (53, 3053, 5353, None)
+
+
 class DetectionEngine:
     """Evaluates live telemetry for internal & external threats."""
 
@@ -415,7 +428,8 @@ class DetectionEngine:
             src_label, src_mac, is_watch = label_for(src)
 
             # 1. Direct DNS / DoT bypass (LAN client talking directly to external port 53 or 853)
-            if src_private and not dst_private and dport in (53, 853):
+            # Ignore port-53 flows already DNAT-intercepted by router Force-DNS -> AdGuard Home (:3053)
+            if src_private and not dst_private and dport in (53, 853) and not is_intercepted_dns_flow(conn, settings.router_host):
                 label = "DNS-over-TLS (853)" if dport == 853 else "Direct external DNS (53)"
                 await self.db.create_alert(
                     severity="critical" if is_watch else "high",

@@ -72,6 +72,31 @@ CONNTRACK_LINE_RE = re.compile(
     r"src=(?P<src>\S+)\s+dst=(?P<dst>\S+)\s+"
     r"(?:sport=(?P<sport>\d+)\s+dport=(?P<dport>\d+))?"
 )
+CONNTRACK_REPLY_RE = re.compile(
+    r"src=(?P<reply_src>\S+)\s+dst=(?P<reply_dst>\S+)\s*"
+    r"(?:sport=(?P<reply_sport>\d+)\s+dport=(?P<reply_dport>\d+))?"
+)
+
+
+def parse_conntrack_line(line: str) -> dict[str, Any] | None:
+    """Parse one `conntrack -L` line including both original and reply NAT tuples."""
+    m = CONNTRACK_LINE_RE.search(line)
+    if not m:
+        return None
+    reply = CONNTRACK_REPLY_RE.search(line[m.end():])
+    return {
+        "proto": m.group("proto"),
+        "state": m.group("state") or "",
+        "src_ip": m.group("src"),
+        "dst_ip": m.group("dst"),
+        "src_port": int(m.group("sport")) if m.group("sport") else None,
+        "dst_port": int(m.group("dport")) if m.group("dport") else None,
+        "reply_src_ip": reply.group("reply_src") if reply else "",
+        "reply_dst_ip": reply.group("reply_dst") if reply else "",
+        "reply_src_port": int(reply.group("reply_sport")) if reply and reply.group("reply_sport") else None,
+        "reply_dst_port": int(reply.group("reply_dport")) if reply and reply.group("reply_dport") else None,
+        "assured": "[ASSURED]" in line,
+    }
 
 
 @dataclass
@@ -216,26 +241,9 @@ class RouterSSHClient:
         # Parse conntrack -L
         connections: list[dict[str, Any]] = []
         for line in sections.get("CONNTRACK", []):
-            m = CONNTRACK_LINE_RE.search(line)
-            if not m:
-                continue
-            proto = m.group("proto")
-            src = m.group("src")
-            dst = m.group("dst")
-            sport = int(m.group("sport")) if m.group("sport") else None
-            dport = int(m.group("dport")) if m.group("dport") else None
-            state = m.group("state") or ""
-            connections.append(
-                {
-                    "proto": proto,
-                    "state": state,
-                    "src_ip": src,
-                    "dst_ip": dst,
-                    "src_port": sport,
-                    "dst_port": dport,
-                    "assured": "[ASSURED]" in line,
-                }
-            )
+            parsed = parse_conntrack_line(line)
+            if parsed:
+                connections.append(parsed)
 
         # Parse quarantined MACs from nftables set
         quarantined_macs = [
@@ -527,20 +535,9 @@ class RouterSSHClient:
         raw = await self.run(cmd, timeout=10)
         connections: list[dict[str, Any]] = []
         for line in raw.splitlines():
-            m = CONNTRACK_LINE_RE.search(line)
-            if not m:
-                continue
-            connections.append(
-                {
-                    "proto": m.group("proto"),
-                    "state": m.group("state") or "",
-                    "src_ip": m.group("src"),
-                    "dst_ip": m.group("dst"),
-                    "src_port": int(m.group("sport")) if m.group("sport") else None,
-                    "dst_port": int(m.group("dport")) if m.group("dport") else None,
-                    "assured": "[ASSURED]" in line,
-                }
-            )
+            parsed = parse_conntrack_line(line)
+            if parsed:
+                connections.append(parsed)
         return connections
 
     @staticmethod

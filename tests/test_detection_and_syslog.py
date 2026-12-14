@@ -3,11 +3,13 @@ from __future__ import annotations
 import ipaddress
 import unittest
 
+from backend.app.collectors.router_ssh import parse_conntrack_line
 from backend.app.collectors.syslog_server import is_noisy_syslog_event, parse_syslog_packet
 from backend.app.detection.engine import (
     detect_dtls_ssl_vpn_by_ip,
     detect_udp_vpn_tunnels_by_ip,
     extract_active_vpn_gateways_by_ip,
+    is_intercepted_dns_flow,
 )
 from backend.app.threat_intel import is_safe_public_network, parse_ip_feed
 
@@ -98,6 +100,38 @@ class TestDetectionAndSyslog(unittest.TestCase):
         self.assertEqual(as_str, {"185.220.101.1/32", "45.155.205.0/24"})
         self.assertFalse(is_safe_public_network(ipaddress.IPv4Network("192.168.0.0/16")))
         self.assertFalse(is_safe_public_network(ipaddress.IPv4Network("2.0.0.0/7")))
+
+    def test_conntrack_intercepted_force_dns_not_flagged_as_bypass(self) -> None:
+        # Real Flint 3 conntrack line when Force-DNS DNAT redirects 8.8.8.8:53 -> 192.168.8.1:3053
+        dnat_line = (
+            "udp      17 29 src=192.168.8.158 dst=8.8.8.8 sport=53271 dport=53 packets=1 bytes=61 "
+            "src=192.168.8.1 dst=192.168.8.158 sport=3053 dport=53271 packets=1 bytes=285 mark=0 use=2"
+        )
+        dnat_conn = parse_conntrack_line(dnat_line)
+        self.assertIsNotNone(dnat_conn)
+        assert dnat_conn is not None
+        self.assertEqual(dnat_conn["reply_src_ip"], "192.168.8.1")
+        self.assertEqual(dnat_conn["reply_src_port"], 3053)
+        self.assertTrue(is_intercepted_dns_flow(dnat_conn, "192.168.8.1"))
+
+        # Unintercepted direct bypass (reply comes back from public 8.8.8.8:53 to WAN IP)
+        bypass_line = (
+            "udp      17 29 src=192.168.8.158 dst=8.8.8.8 sport=53271 dport=53 packets=1 bytes=61 "
+            "src=8.8.8.8 dst=80.193.159.63 sport=53 dport=53271 packets=1 bytes=285 mark=0 use=1"
+        )
+        bypass_conn = parse_conntrack_line(bypass_line)
+        self.assertIsNotNone(bypass_conn)
+        assert bypass_conn is not None
+        self.assertEqual(bypass_conn["reply_src_ip"], "8.8.8.8")
+        self.assertFalse(is_intercepted_dns_flow(bypass_conn, "192.168.8.1"))
+
+        # DoT (port 853) is never considered Force-DNS intercepted
+        dot_conn = {
+            "dst_port": 853,
+            "reply_src_ip": "192.168.8.1",
+            "reply_src_port": 3053,
+        }
+        self.assertFalse(is_intercepted_dns_flow(dot_conn, "192.168.8.1"))
 
 
 if __name__ == "__main__":
