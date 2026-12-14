@@ -309,7 +309,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-AUTH_EXEMPT_PATHS = {"/", "/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
+AUTH_EXEMPT_PATHS = {"/", "/favicon.ico", "/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
 
 
 @app.middleware("http")
@@ -1863,6 +1863,14 @@ async def run_maintenance_cleanup(body: MaintenanceCleanupPayload) -> dict[str, 
 FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend"
 if FRONTEND_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    fav_file = FRONTEND_DIR / "favicon.svg"
+    if fav_file.exists():
+        return FileResponse(str(fav_file), media_type="image/svg+xml")
+    return Response(status_code=204)
 
 
 @app.get("/")
